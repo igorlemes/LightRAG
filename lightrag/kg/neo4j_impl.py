@@ -119,12 +119,21 @@ class Neo4JStorage(BaseGraphStorage):
 
     async def initialize(self):
         async with get_data_init_lock():
-            URI = os.environ.get("NEO4J_URI", config.get("neo4j", "uri", fallback=None))
-            USERNAME = os.environ.get(
-                "NEO4J_USERNAME", config.get("neo4j", "username", fallback=None)
+            URI = self.global_config.get(
+                "neo4j_uri",
+                os.environ.get("NEO4J_URI", config.get("neo4j", "uri", fallback=None)),
             )
-            PASSWORD = os.environ.get(
-                "NEO4J_PASSWORD", config.get("neo4j", "password", fallback=None)
+            USERNAME = self.global_config.get(
+                "neo4j_username",
+                os.environ.get(
+                    "NEO4J_USERNAME", config.get("neo4j", "username", fallback=None)
+                ),
+            )
+            PASSWORD = self.global_config.get(
+                "neo4j_password",
+                os.environ.get(
+                    "NEO4J_PASSWORD", config.get("neo4j", "password", fallback=None)
+                ),
             )
             MAX_CONNECTION_POOL_SIZE = int(
                 os.environ.get(
@@ -168,8 +177,11 @@ class Neo4JStorage(BaseGraphStorage):
                 "NEO4J_KEEP_ALIVE",
                 config.get("neo4j", "keep_alive", fallback="true"),
             ).lower() in ("true", "1", "yes", "on")
-            DATABASE = os.environ.get(
-                "NEO4J_DATABASE", re.sub(r"[^a-zA-Z0-9-]", "-", self.namespace)
+            DATABASE = self.global_config.get(
+                "neo4j_database",
+                os.environ.get(
+                    "NEO4J_DATABASE", re.sub(r"[^a-zA-Z0-9-]", "-", self.namespace)
+                ),
             )
             """The default value approach for the DATABASE is only intended to maintain compatibility with legacy practices."""
 

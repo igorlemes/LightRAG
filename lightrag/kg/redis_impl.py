@@ -143,6 +143,11 @@ class RedisKVStorage(BaseKVStorage):
                     f"Using passed workspace parameter: '{effective_workspace}'"
                 )
 
+        # Check for global_config override (highest priority for multi-tenancy)
+        config_prefix = self.global_config.get("redis_workspace_prefix")
+        if config_prefix:
+            effective_workspace = config_prefix
+
         # Build final_namespace with workspace prefix for data isolation
         # Keep original namespace unchanged for type detection logic
         if effective_workspace:
@@ -156,8 +161,11 @@ class RedisKVStorage(BaseKVStorage):
             self.workspace = ""
             logger.debug(f"Final namespace (no workspace): '{self.final_namespace}'")
 
-        self._redis_url = os.environ.get(
-            "REDIS_URI", config.get("redis", "uri", fallback="redis://localhost:6379")
+        self._redis_url = self.global_config.get(
+            "redis_uri",
+            os.environ.get(
+                "REDIS_URI", config.get("redis", "uri", fallback="redis://localhost:6379")
+            ),
         )
         self._pool = None
         self._redis = None
@@ -536,6 +544,11 @@ class RedisDocStatusStorage(DocStatusStorage):
                     f"Using passed workspace parameter: '{effective_workspace}'"
                 )
 
+        # Check for global_config override (highest priority for multi-tenancy)
+        config_prefix = self.global_config.get("redis_workspace_prefix")
+        if config_prefix:
+            effective_workspace = config_prefix
+
         # Build final_namespace with workspace prefix for data isolation
         # Keep original namespace unchanged for type detection logic
         if effective_workspace:
@@ -551,8 +564,11 @@ class RedisDocStatusStorage(DocStatusStorage):
                 f"[{self.workspace}] Final namespace (no workspace): '{self.namespace}'"
             )
 
-        self._redis_url = os.environ.get(
-            "REDIS_URI", config.get("redis", "uri", fallback="redis://localhost:6379")
+        self._redis_url = self.global_config.get(
+            "redis_uri",
+            os.environ.get(
+                "REDIS_URI", config.get("redis", "uri", fallback="redis://localhost:6379")
+            ),
         )
         self._pool = None
         self._redis = None

@@ -439,6 +439,9 @@ class LightRAG:
     ollama_server_infos: Optional[OllamaServerInfos] = field(default=None)
     """Configuration for Ollama server information."""
 
+    addon_params: Dict[str, Any] = field(default_factory=dict)
+    """Additional parameters to pass to global_config for storage implementations."""
+
     _storages_status: StoragesStatus = field(default=StoragesStatus.NOT_CREATED)
 
     def __post_init__(self):
@@ -533,6 +536,10 @@ class LightRAG:
         global_config = asdict(self)
         # Restore original EmbeddingFunc object (asdict converts it to dict)
         global_config["embedding_func"] = original_embedding_func
+        
+        # Merge addon_params into global_config
+        if self.addon_params:
+            global_config.update(self.addon_params)
 
         _print_config = ",\n  ".join([f"{k} = {v}" for k, v in global_config.items()])
         logger.debug(f"LightRAG init with param:\n  {_print_config}\n")
