@@ -288,7 +288,9 @@ class RedisKVStorage(BaseKVStorage):
                 return None
 
     @redis_retry
-    async def get_by_ids(self, ids: list[str]) -> list[dict[str, Any]]:
+    async def get_by_ids(
+        self, ids: list[str], acl_filter: list[str] | None = None
+    ) -> list[dict[str, Any]]:
         async with self._get_redis_connection() as redis:
             try:
                 pipe = redis.pipeline()
@@ -300,6 +302,13 @@ class RedisKVStorage(BaseKVStorage):
                 for result in results:
                     if result:
                         data = json.loads(result)
+                        # Post-filter by ACL if provided
+                        if acl_filter:
+                            tags = data.get("access_control_tags", [])
+                            if not any(tag in acl_filter for tag in tags):
+                                processed_results.append(None)
+                                continue
+
                         # Ensure time fields are present for all documents
                         data.setdefault("create_time", 0)
                         data.setdefault("update_time", 0)
@@ -677,7 +686,9 @@ class RedisDocStatusStorage(DocStatusStorage):
             existing_ids = {keys_list[i] for i, exists in enumerate(results) if exists}
             return set(keys) - existing_ids
 
-    async def get_by_ids(self, ids: list[str]) -> list[dict[str, Any]]:
+    async def get_by_ids(
+        self, ids: list[str], acl_filter: list[str] | None = None
+    ) -> list[dict[str, Any]]:
         ordered_results: list[dict[str, Any] | None] = []
         async with self._get_redis_connection() as redis:
             try:
@@ -689,7 +700,14 @@ class RedisDocStatusStorage(DocStatusStorage):
                 for result_data in results:
                     if result_data:
                         try:
-                            ordered_results.append(json.loads(result_data))
+                            data = json.loads(result_data)
+                            # Post-filter by ACL if provided
+                            if acl_filter:
+                                tags = data.get("access_control_tags", [])
+                                if not any(tag in acl_filter for tag in tags):
+                                    ordered_results.append(None)
+                                    continue
+                            ordered_results.append(data)
                         except json.JSONDecodeError as e:
                             logger.error(
                                 f"[{self.workspace}] JSON decode error in get_by_ids: {e}"

@@ -2443,6 +2443,7 @@ async def pick_by_vector_similarity(
     entity_info: list[dict[str, Any]],
     embedding_func: callable,
     query_embedding=None,
+    acl_filter: list[str] | None = None,
 ) -> list[str]:
     """
     Vector similarity-based text chunk selection algorithm.
@@ -2457,6 +2458,7 @@ async def pick_by_vector_similarity(
         num_of_chunks: Number of chunks to select
         entity_info: List of entity information containing chunk IDs
         embedding_func: Embedding function to compute query embedding
+        acl_filter: List of authorized access control tags.
 
     Returns:
         List of selected text chunk IDs sorted by similarity (highest first)
@@ -2501,8 +2503,10 @@ async def pick_by_vector_similarity(
                 "Using pre-computed query embedding for vector similarity chunk selection"
             )
 
-        # Get chunk embeddings from vector database
-        chunk_vectors = await chunks_vdb.get_vectors_by_ids(all_chunk_ids)
+        # Get chunk embeddings from vector database with ACL filter
+        chunk_vectors = await chunks_vdb.get_vectors_by_ids(
+            all_chunk_ids, acl_filter=acl_filter
+        )
         logger.debug(
             f"Vector similarity chunk selection: {len(chunk_vectors)} chunk vectors Retrieved"
         )

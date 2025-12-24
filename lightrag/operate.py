@@ -3431,7 +3431,10 @@ async def _get_vector_context(
         cosine_threshold = chunks_vdb.cosine_better_than_threshold
 
         results = await chunks_vdb.query(
-            query, top_k=search_top_k, query_embedding=query_embedding
+            query,
+            top_k=search_top_k,
+            query_embedding=query_embedding,
+            acl_filter=query_param.acl_filter,
         )
         if not results:
             logger.info(
@@ -4217,7 +4220,9 @@ async def _get_node_data(
         f"Query nodes: {query} (top_k:{query_param.top_k}, cosine:{entities_vdb.cosine_better_than_threshold})"
     )
 
-    results = await entities_vdb.query(query, top_k=query_param.top_k)
+    results = await entities_vdb.query(
+        query, top_k=query_param.top_k, acl_filter=query_param.acl_filter
+    )
 
     if not len(results):
         return [], []
@@ -4227,8 +4232,12 @@ async def _get_node_data(
 
     # Call the batch node retrieval and degree functions concurrently.
     nodes_dict, degrees_dict = await asyncio.gather(
-        knowledge_graph_inst.get_nodes_batch(node_ids),
-        knowledge_graph_inst.node_degrees_batch(node_ids),
+        knowledge_graph_inst.get_nodes_batch(
+            node_ids, acl_filter=query_param.acl_filter
+        ),
+        knowledge_graph_inst.node_degrees_batch(
+            node_ids, acl_filter=query_param.acl_filter
+        ),
     )
 
     # Now, if you need the node data and degree in order:
@@ -4270,7 +4279,9 @@ async def _find_most_related_edges_from_entities(
     knowledge_graph_inst: BaseGraphStorage,
 ):
     node_names = [dp["entity_name"] for dp in node_datas]
-    batch_edges_dict = await knowledge_graph_inst.get_nodes_edges_batch(node_names)
+    batch_edges_dict = await knowledge_graph_inst.get_nodes_edges_batch(
+        node_names, acl_filter=query_param.acl_filter
+    )
 
     all_edges = []
     seen = set()
@@ -4291,8 +4302,12 @@ async def _find_most_related_edges_from_entities(
 
     # Call the batched functions concurrently.
     edge_data_dict, edge_degrees_dict = await asyncio.gather(
-        knowledge_graph_inst.get_edges_batch(edge_pairs_dicts),
-        knowledge_graph_inst.edge_degrees_batch(edge_pairs_tuples),
+        knowledge_graph_inst.get_edges_batch(
+            edge_pairs_dicts, acl_filter=query_param.acl_filter
+        ),
+        knowledge_graph_inst.edge_degrees_batch(
+            edge_pairs_tuples, acl_filter=query_param.acl_filter
+        ),
     )
 
     # Reconstruct edge_datas list in the same order as the deduplicated results.
@@ -4421,6 +4436,7 @@ async def _find_related_text_unit_from_entities(
                     entity_info=entities_with_chunks,
                     embedding_func=actual_embedding_func,
                     query_embedding=query_embedding,
+                    acl_filter=query_param.acl_filter,
                 )
 
                 if selected_chunk_ids == []:
@@ -4457,8 +4473,9 @@ async def _find_related_text_unit_from_entities(
     unique_chunk_ids = list(
         dict.fromkeys(selected_chunk_ids)
     )  # Remove duplicates while preserving order
-    chunk_data_list = await text_chunks_db.get_by_ids(unique_chunk_ids)
-
+    chunk_data_list = await text_chunks_db.get_by_ids(
+        unique_chunk_ids, acl_filter=query_param.acl_filter
+    )
     # Step 6: Build result chunks with valid data and update chunk tracking
     result_chunks = []
     for i, (chunk_id, chunk_data) in enumerate(zip(unique_chunk_ids, chunk_data_list)):
@@ -4489,7 +4506,9 @@ async def _get_edge_data(
         f"Query edges: {keywords} (top_k:{query_param.top_k}, cosine:{relationships_vdb.cosine_better_than_threshold})"
     )
 
-    results = await relationships_vdb.query(keywords, top_k=query_param.top_k)
+    results = await relationships_vdb.query(
+        keywords, top_k=query_param.top_k, acl_filter=query_param.acl_filter
+    )
 
     if not len(results):
         return [], []
@@ -4497,7 +4516,9 @@ async def _get_edge_data(
     # Prepare edge pairs in two forms:
     # For the batch edge properties function, use dicts.
     edge_pairs_dicts = [{"src": r["src_id"], "tgt": r["tgt_id"]} for r in results]
-    edge_data_dict = await knowledge_graph_inst.get_edges_batch(edge_pairs_dicts)
+    edge_data_dict = await knowledge_graph_inst.get_edges_batch(
+        edge_pairs_dicts, acl_filter=query_param.acl_filter
+    )
 
     # Reconstruct edge_datas list in the same order as results.
     edge_datas = []
@@ -4552,7 +4573,9 @@ async def _find_most_related_entities_from_relationships(
             seen.add(e["tgt_id"])
 
     # Only get nodes data, no need for node degrees
-    nodes_dict = await knowledge_graph_inst.get_nodes_batch(entity_names)
+    nodes_dict = await knowledge_graph_inst.get_nodes_batch(
+        entity_names, acl_filter=query_param.acl_filter
+    )
 
     # Rebuild the list in the same order as entity_names
     node_datas = []
@@ -4710,6 +4733,7 @@ async def _find_related_text_unit_from_relations(
                     entity_info=relations_with_chunks,
                     embedding_func=actual_embedding_func,
                     query_embedding=query_embedding,
+                    acl_filter=query_param.acl_filter,
                 )
 
                 if selected_chunk_ids == []:
@@ -4749,7 +4773,9 @@ async def _find_related_text_unit_from_relations(
     unique_chunk_ids = list(
         dict.fromkeys(selected_chunk_ids)
     )  # Remove duplicates while preserving order
-    chunk_data_list = await text_chunks_db.get_by_ids(unique_chunk_ids)
+    chunk_data_list = await text_chunks_db.get_by_ids(
+        unique_chunk_ids, acl_filter=query_param.acl_filter
+    )
 
     # Step 6: Build result chunks with valid data and update chunk tracking
     result_chunks = []

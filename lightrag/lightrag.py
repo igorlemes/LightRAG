@@ -2693,6 +2693,7 @@ class LightRAG:
             model_func=param.model_func,
             user_prompt=param.user_prompt,
             enable_rerank=param.enable_rerank,
+            acl_filter=param.acl_filter,
         )
 
         query_result = None

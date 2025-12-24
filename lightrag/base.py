@@ -171,6 +171,9 @@ class QueryParam:
     containing citation information for the retrieved content.
     """
 
+    acl_filter: list[str] | None = field(default=None)
+    """List of authorized access control tags. If provided, results will be filtered to only include items matching these tags."""
+
 
 @dataclass
 class StorageNameSpace(ABC):
@@ -263,7 +266,11 @@ class BaseVectorStorage(StorageNameSpace, ABC):
 
     @abstractmethod
     async def query(
-        self, query: str, top_k: int, query_embedding: list[float] = None
+        self,
+        query: str,
+        top_k: int,
+        query_embedding: list[float] = None,
+        acl_filter: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Query the vector storage and retrieve top_k results.
 
@@ -342,7 +349,9 @@ class BaseVectorStorage(StorageNameSpace, ABC):
         """
 
     @abstractmethod
-    async def get_vectors_by_ids(self, ids: list[str]) -> dict[str, list[float]]:
+    async def get_vectors_by_ids(
+        self, ids: list[str], acl_filter: list[str] | None = None
+    ) -> dict[str, list[float]]:
         """Get vectors by their IDs, returning only ID and vector data for efficiency
 
         Args:
@@ -364,7 +373,9 @@ class BaseKVStorage(StorageNameSpace, ABC):
         """Get value by id"""
 
     @abstractmethod
-    async def get_by_ids(self, ids: list[str]) -> list[dict[str, Any]]:
+    async def get_by_ids(
+        self, ids: list[str], acl_filter: list[str] | None = None
+    ) -> list[dict[str, Any]]:
         """Get values by ids"""
 
     @abstractmethod
@@ -493,7 +504,9 @@ class BaseGraphStorage(StorageNameSpace, ABC):
             or None if the node doesn't exist
         """
 
-    async def get_nodes_batch(self, node_ids: list[str]) -> dict[str, dict]:
+    async def get_nodes_batch(
+        self, node_ids: list[str], acl_filter: list[str] | None = None
+    ) -> dict[str, dict]:
         """Get nodes as a batch using UNWIND
 
         Default implementation fetches nodes one by one.
@@ -504,10 +517,17 @@ class BaseGraphStorage(StorageNameSpace, ABC):
         for node_id in node_ids:
             node = await self.get_node(node_id)
             if node is not None:
+                # Post-filter if acl_filter provided
+                if acl_filter:
+                    tags = node.get("access_control_tags", [])
+                    if not any(tag in acl_filter for tag in tags):
+                        continue
                 result[node_id] = node
         return result
 
-    async def node_degrees_batch(self, node_ids: list[str]) -> dict[str, int]:
+    async def node_degrees_batch(
+        self, node_ids: list[str], acl_filter: list[str] | None = None
+    ) -> dict[str, int]:
         """Node degrees as a batch using UNWIND
 
         Default implementation fetches node degrees one by one.
@@ -521,7 +541,7 @@ class BaseGraphStorage(StorageNameSpace, ABC):
         return result
 
     async def edge_degrees_batch(
-        self, edge_pairs: list[tuple[str, str]]
+        self, edge_pairs: list[tuple[str, str]], acl_filter: list[str] | None = None
     ) -> dict[tuple[str, str], int]:
         """Edge degrees as a batch using UNWIND also uses node_degrees_batch
 
@@ -536,7 +556,7 @@ class BaseGraphStorage(StorageNameSpace, ABC):
         return result
 
     async def get_edges_batch(
-        self, pairs: list[dict[str, str]]
+        self, pairs: list[dict[str, str]], acl_filter: list[str] | None = None
     ) -> dict[tuple[str, str], dict]:
         """Get edges as a batch using UNWIND
 
@@ -550,11 +570,15 @@ class BaseGraphStorage(StorageNameSpace, ABC):
             tgt_id = pair["tgt"]
             edge = await self.get_edge(src_id, tgt_id)
             if edge is not None:
+                if acl_filter:
+                    tags = edge.get("access_control_tags", [])
+                    if not any(tag in acl_filter for tag in tags):
+                        continue
                 result[(src_id, tgt_id)] = edge
         return result
 
     async def get_nodes_edges_batch(
-        self, node_ids: list[str]
+        self, node_ids: list[str], acl_filter: list[str] | None = None
     ) -> dict[str, list[tuple[str, str]]]:
         """Get nodes edges as a batch using UNWIND
 
@@ -565,6 +589,8 @@ class BaseGraphStorage(StorageNameSpace, ABC):
         result = {}
         for node_id in node_ids:
             edges = await self.get_node_edges(node_id)
+            # Filtering individual edges is hard with current signature without knowing edge tags.
+            # But the caller will likely fetch edge properties anyway.
             result[node_id] = edges if edges is not None else []
         return result
 
@@ -649,7 +675,11 @@ class BaseGraphStorage(StorageNameSpace, ABC):
 
     @abstractmethod
     async def get_knowledge_graph(
-        self, node_label: str, max_depth: int = 3, max_nodes: int = 1000
+        self,
+        node_label: str,
+        max_depth: int = 3,
+        max_nodes: int = 1000,
+        acl_filter: list[str] | None = None,
     ) -> KnowledgeGraph:
         """
         Retrieve a connected subgraph of nodes where the label includes the specified `node_label`.

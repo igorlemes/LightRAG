@@ -562,26 +562,39 @@ class Neo4JStorage(BaseGraphStorage):
                 raise
 
     @READ_RETRY
-    async def get_nodes_batch(self, node_ids: list[str]) -> dict[str, dict]:
+    async def get_nodes_batch(
+        self, node_ids: list[str], acl_filter: list[str] | None = None
+    ) -> dict[str, dict]:
         """
         Retrieve multiple nodes in one query using UNWIND.
 
         Args:
             node_ids: List of node entity IDs to fetch.
+            acl_filter: List of authorized access control tags.
 
         Returns:
             A dictionary mapping each node_id to its node data (or None if not found).
         """
         workspace_label = self._get_workspace_label()
+        acl_query_param = {"acl_filter": acl_filter} if acl_filter else {}
+        acl_where_clause = (
+            "ANY(tag IN n.access_control_tags WHERE tag IN $acl_filter)"
+            if acl_filter
+            else "1=1"
+        )
+
         async with self._driver.session(
             database=self._DATABASE, default_access_mode="READ"
         ) as session:
             query = f"""
             UNWIND $node_ids AS id
             MATCH (n:`{workspace_label}` {{entity_id: id}})
+            WHERE {acl_where_clause}
             RETURN n.entity_id AS entity_id, n
             """
-            result = await session.run(query, node_ids=node_ids)
+            result = await session.run(
+                query, node_ids=node_ids, **acl_query_param
+            )
             nodes = {}
             async for record in result:
                 entity_id = record["entity_id"]
@@ -648,27 +661,48 @@ class Neo4JStorage(BaseGraphStorage):
                 raise
 
     @READ_RETRY
-    async def node_degrees_batch(self, node_ids: list[str]) -> dict[str, int]:
+    async def node_degrees_batch(
+        self, node_ids: list[str], acl_filter: list[str] | None = None
+    ) -> dict[str, int]:
         """
         Retrieve the degree for multiple nodes in a single query using UNWIND.
 
         Args:
             node_ids: List of node labels (entity_id values) to look up.
+            acl_filter: List of authorized access control tags.
 
         Returns:
             A dictionary mapping each node_id to its degree (number of relationships).
             If a node is not found, its degree will be set to 0.
         """
         workspace_label = self._get_workspace_label()
+        acl_query_param = {"acl_filter": acl_filter} if acl_filter else {}
+        acl_where_clause = (
+            "ANY(tag IN n.access_control_tags WHERE tag IN $acl_filter)"
+            if acl_filter
+            else "1=1"
+        )
+        # For relations 'r', we should also filter by their tags
+        acl_where_clause_r = (
+            "ANY(tag IN r.access_control_tags WHERE tag IN $acl_filter)"
+            if acl_filter
+            else "1=1"
+        )
+
         async with self._driver.session(
             database=self._DATABASE, default_access_mode="READ"
         ) as session:
             query = f"""
                 UNWIND $node_ids AS id
                 MATCH (n:`{workspace_label}` {{entity_id: id}})
-                RETURN n.entity_id AS entity_id, count {{ (n)--() }} AS degree;
+                WHERE {acl_where_clause}
+                OPTIONAL MATCH (n)-[r]-()
+                WHERE {acl_where_clause_r}
+                RETURN n.entity_id AS entity_id, count(r) AS degree;
             """
-            result = await session.run(query, node_ids=node_ids)
+            result = await session.run(
+                query, node_ids=node_ids, **acl_query_param
+            )
             degrees = {}
             async for record in result:
                 entity_id = record["entity_id"]
@@ -823,27 +857,36 @@ class Neo4JStorage(BaseGraphStorage):
 
     @READ_RETRY
     async def get_edges_batch(
-        self, pairs: list[dict[str, str]]
+        self, pairs: list[dict[str, str]], acl_filter: list[str] | None = None
     ) -> dict[tuple[str, str], dict]:
         """
         Retrieve edge properties for multiple (src, tgt) pairs in one query.
 
         Args:
             pairs: List of dictionaries, e.g. [{"src": "node1", "tgt": "node2"}, ...]
+            acl_filter: List of authorized access control tags.
 
         Returns:
             A dictionary mapping (src, tgt) tuples to their edge properties.
         """
         workspace_label = self._get_workspace_label()
+        acl_query_param = {"acl_filter": acl_filter} if acl_filter else {}
+        acl_where_clause = (
+            "ANY(tag IN r.access_control_tags WHERE tag IN $acl_filter)"
+            if acl_filter
+            else "1=1"
+        )
+
         async with self._driver.session(
             database=self._DATABASE, default_access_mode="READ"
         ) as session:
             query = f"""
             UNWIND $pairs AS pair
             MATCH (start:`{workspace_label}` {{entity_id: pair.src}})-[r:DIRECTED]-(end:`{workspace_label}` {{entity_id: pair.tgt}})
+            WHERE {acl_where_clause}
             RETURN pair.src AS src_id, pair.tgt AS tgt_id, collect(properties(r)) AS edges
             """
-            result = await session.run(query, pairs=pairs)
+            result = await session.run(query, pairs=pairs, **acl_query_param)
             edges_dict = {}
             async for record in result:
                 src = record["src_id"]
@@ -942,7 +985,7 @@ class Neo4JStorage(BaseGraphStorage):
 
     @READ_RETRY
     async def get_nodes_edges_batch(
-        self, node_ids: list[str]
+        self, node_ids: list[str], acl_filter: list[str] | None = None
     ) -> dict[str, list[tuple[str, str]]]:
         """
         Batch retrieve edges for multiple nodes in one query using UNWIND.
@@ -951,6 +994,7 @@ class Neo4JStorage(BaseGraphStorage):
 
         Args:
             node_ids: List of node IDs (entity_id) for which to retrieve edges.
+            acl_filter: List of authorized access control tags.
 
         Returns:
             A dictionary mapping each node ID to its list of edge tuples (source, target).
@@ -958,20 +1002,30 @@ class Neo4JStorage(BaseGraphStorage):
             - Outgoing edges: (queried_node, connected_node)
             - Incoming edges: (connected_node, queried_node)
         """
+        workspace_label = self._get_workspace_label()
+        acl_query_param = {"acl_filter": acl_filter} if acl_filter else {}
+        acl_where_clause_r = (
+            "ANY(tag IN r.access_control_tags WHERE tag IN $acl_filter)"
+            if acl_filter
+            else "1=1"
+        )
+
         async with self._driver.session(
             database=self._DATABASE, default_access_mode="READ"
         ) as session:
             # Query to get both outgoing and incoming edges
-            workspace_label = self._get_workspace_label()
             query = f"""
                 UNWIND $node_ids AS id
                 MATCH (n:`{workspace_label}` {{entity_id: id}})
                 OPTIONAL MATCH (n)-[r]-(connected:`{workspace_label}`)
+                WHERE {acl_where_clause_r}
                 RETURN id AS queried_id, n.entity_id AS node_entity_id,
                        connected.entity_id AS connected_entity_id,
                        startNode(r).entity_id AS start_entity_id
             """
-            result = await session.run(query, node_ids=node_ids)
+            result = await session.run(
+                query, node_ids=node_ids, **acl_query_param
+            )
 
             # Initialize the dictionary with empty lists for each node ID
             edges_dict = {node_id: [] for node_id in node_ids}
@@ -1114,6 +1168,7 @@ class Neo4JStorage(BaseGraphStorage):
         node_label: str,
         max_depth: int = 3,
         max_nodes: int = None,
+        acl_filter: list[str] | None = None,
     ) -> KnowledgeGraph:
         """
         Retrieve a connected subgraph of nodes where the label includes the specified `node_label`.
@@ -1139,18 +1194,24 @@ class Neo4JStorage(BaseGraphStorage):
         seen_nodes = set()
         seen_edges = set()
 
+        # Prepare ACL filter clause
+        acl_query_param = {"acl_filter": acl_filter} if acl_filter else {}
+        acl_where_clause = (
+            "ANY(tag IN n.access_control_tags WHERE tag IN $acl_filter)"
+            if acl_filter
+            else "1=1"
+        )
+
         async with self._driver.session(
             database=self._DATABASE, default_access_mode="READ"
         ) as session:
             try:
                 if node_label == "*":
                     # First check total node count to determine if graph is truncated
-                    count_query = (
-                        f"MATCH (n:`{workspace_label}`) RETURN count(n) as total"
-                    )
+                    count_query = f"MATCH (n:`{workspace_label}`) WHERE {acl_where_clause} RETURN count(n) as total"
                     count_result = None
                     try:
-                        count_result = await session.run(count_query)
+                        count_result = await session.run(count_query, **acl_query_param)
                         count_record = await count_result.single()
 
                         if count_record and count_record["total"] > max_nodes:
@@ -1165,6 +1226,7 @@ class Neo4JStorage(BaseGraphStorage):
                     # Run main query to get nodes with highest degree
                     main_query = f"""
                     MATCH (n:`{workspace_label}`)
+                    WHERE {acl_where_clause}
                     OPTIONAL MATCH (n)-[r]-()
                     WITH n, COALESCE(count(r), 0) AS degree
                     ORDER BY degree DESC
@@ -1181,7 +1243,7 @@ class Neo4JStorage(BaseGraphStorage):
                     try:
                         result_set = await session.run(
                             main_query,
-                            {"max_nodes": max_nodes},
+                            {"max_nodes": max_nodes, **acl_query_param},
                         )
                         record = await result_set.single()
                     finally:
@@ -1191,9 +1253,11 @@ class Neo4JStorage(BaseGraphStorage):
                 else:
                     # return await self._robust_fallback(node_label, max_depth, max_nodes)
                     # First try without limit to check if we need to truncate
+                    # Update ACL clause for start node
+                    acl_where_clause_start = acl_where_clause.replace("n.", "start.")
                     full_query = f"""
                     MATCH (start:`{workspace_label}`)
-                    WHERE start.entity_id = $entity_id
+                    WHERE start.entity_id = $entity_id AND {acl_where_clause_start}
                     WITH start
                     CALL apoc.path.subgraphAll(start, {{
                         relationshipFilter: '',
@@ -1203,8 +1267,10 @@ class Neo4JStorage(BaseGraphStorage):
                         bfs: true
                     }})
                     YIELD nodes, relationships
-                    WITH nodes, relationships, size(nodes) AS total_nodes
                     UNWIND nodes AS node
+                    WITH node, relationships WHERE {acl_where_clause}
+                    WITH collect(node) as filtered_nodes, relationships, size(collect(node)) as total_nodes
+                    UNWIND filtered_nodes AS node
                     WITH collect({{node: node}}) AS node_info, relationships, total_nodes
                     RETURN node_info, relationships, total_nodes
                     """
@@ -1217,6 +1283,7 @@ class Neo4JStorage(BaseGraphStorage):
                             {
                                 "entity_id": node_label,
                                 "max_depth": max_depth,
+                                **acl_query_param,
                             },
                         )
                         full_record = await full_result.single()
@@ -1247,7 +1314,7 @@ class Neo4JStorage(BaseGraphStorage):
                             # Run limited query
                             limited_query = f"""
                             MATCH (start:`{workspace_label}`)
-                            WHERE start.entity_id = $entity_id
+                            WHERE start.entity_id = $entity_id AND {acl_where_clause_start}
                             WITH start
                             CALL apoc.path.subgraphAll(start, {{
                                 relationshipFilter: '',
@@ -1259,6 +1326,9 @@ class Neo4JStorage(BaseGraphStorage):
                             }})
                             YIELD nodes, relationships
                             UNWIND nodes AS node
+                            WITH node, relationships WHERE {acl_where_clause}
+                            WITH collect(node) as filtered_nodes, relationships
+                            UNWIND filtered_nodes AS node
                             WITH collect({{node: node}}) AS node_info, relationships
                             RETURN node_info, relationships
                             """
@@ -1270,6 +1340,7 @@ class Neo4JStorage(BaseGraphStorage):
                                         "entity_id": node_label,
                                         "max_depth": max_depth,
                                         "max_nodes": max_nodes,
+                                        **acl_query_param,
                                     },
                                 )
                                 record = await result_set.single()
@@ -1322,7 +1393,9 @@ class Neo4JStorage(BaseGraphStorage):
                     logger.warning(
                         f"[{self.workspace}] Neo4j: falling back to basic Cypher recursive search..."
                     )
-                    return await self._robust_fallback(node_label, max_depth, max_nodes)
+                    return await self._robust_fallback(
+                        node_label, max_depth, max_nodes, acl_filter=acl_filter
+                    )
                 else:
                     logger.warning(
                         f"[{self.workspace}] Neo4j: APOC plugin error with wildcard query, returning empty result"
@@ -1331,7 +1404,7 @@ class Neo4JStorage(BaseGraphStorage):
         return result
 
     async def _robust_fallback(
-        self, node_label: str, max_depth: int, max_nodes: int
+        self, node_label: str, max_depth: int, max_nodes: int, acl_filter: list[str] | None = None
     ) -> KnowledgeGraph:
         """
         Fallback implementation when APOC plugin is not available or incompatible.
@@ -1345,6 +1418,14 @@ class Neo4JStorage(BaseGraphStorage):
         visited_edges = set()
         visited_edge_pairs = set()
 
+        # Prepare ACL filter clause
+        acl_query_param = {"acl_filter": acl_filter} if acl_filter else {}
+        acl_where_clause = (
+            "ANY(tag IN n.access_control_tags WHERE tag IN $acl_filter)"
+            if acl_filter
+            else "1=1"
+        )
+
         # Get the starting node's data
         workspace_label = self._get_workspace_label()
         async with self._driver.session(
@@ -1352,9 +1433,12 @@ class Neo4JStorage(BaseGraphStorage):
         ) as session:
             query = f"""
             MATCH (n:`{workspace_label}` {{entity_id: $entity_id}})
+            WHERE {acl_where_clause}
             RETURN id(n) as node_id, n
             """
-            node_result = await session.run(query, entity_id=node_label)
+            node_result = await session.run(
+                query, entity_id=node_label, **acl_query_param
+            )
             try:
                 node_record = await node_result.single()
                 if not node_record:
@@ -1410,12 +1494,17 @@ class Neo4JStorage(BaseGraphStorage):
                 database=self._DATABASE, default_access_mode="READ"
             ) as session:
                 workspace_label = self._get_workspace_label()
+                # Update ACL clause for target node 'b'
+                acl_where_clause_b = acl_where_clause.replace("n.", "b.")
                 query = f"""
                 MATCH (a:`{workspace_label}` {{entity_id: $entity_id}})-[r]-(b)
+                WHERE {acl_where_clause_b}
                 WITH r, b, id(r) as edge_id, id(b) as target_id
                 RETURN r, b, edge_id, target_id
                 """
-                results = await session.run(query, entity_id=current_node.id)
+                results = await session.run(
+                    query, entity_id=current_node.id, **acl_query_param
+                )
 
                 # Get all records and release database connection
                 records = await results.fetch(1000)  # Max neighbor nodes we can handle

@@ -568,7 +568,11 @@ class QdrantVectorDBStorage(BaseVectorStorage):
         return results
 
     async def query(
-        self, query: str, top_k: int, query_embedding: list[float] = None
+        self,
+        query: str,
+        top_k: int,
+        query_embedding: list[float] = None,
+        acl_filter: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         if query_embedding is not None:
             embedding = query_embedding
@@ -578,15 +582,30 @@ class QdrantVectorDBStorage(BaseVectorStorage):
             )  # higher priority for query
             embedding = embedding_result[0]
 
+        # Build filter conditions
+        must_conditions = [workspace_filter_condition(self.effective_workspace)]
+
+        if acl_filter:
+            # Add ACL filter: match any of the tags in acl_filter
+            # Qdrant's 'should' inside a 'must' works like an OR condition for the should list
+            must_conditions.append(
+                models.Filter(
+                    should=[
+                        models.FieldCondition(
+                            key="access_control_tags", match=models.MatchValue(value=tag)
+                        )
+                        for tag in acl_filter
+                    ]
+                )
+            )
+
         results = self._client.query_points(
             collection_name=self.final_namespace,
             query=embedding,
             limit=top_k,
             with_payload=True,
             score_threshold=self.cosine_better_than_threshold,
-            query_filter=models.Filter(
-                must=[workspace_filter_condition(self.effective_workspace)]
-            ),
+            query_filter=models.Filter(must=must_conditions),
         ).points
 
         return [
@@ -843,11 +862,14 @@ class QdrantVectorDBStorage(BaseVectorStorage):
             )
             return []
 
-    async def get_vectors_by_ids(self, ids: list[str]) -> dict[str, list[float]]:
+    async def get_vectors_by_ids(
+        self, ids: list[str], acl_filter: list[str] | None = None
+    ) -> dict[str, list[float]]:
         """Get vectors by their IDs, returning only ID and vector data for efficiency
 
         Args:
             ids: List of unique identifiers
+            acl_filter: List of authorized access control tags.
 
         Returns:
             Dictionary mapping IDs to their vector embeddings
@@ -874,6 +896,12 @@ class QdrantVectorDBStorage(BaseVectorStorage):
             vectors_dict = {}
             for point in results:
                 if point and point.vector is not None and point.payload:
+                    # Post-filter by ACL if provided
+                    if acl_filter:
+                        tags = point.payload.get("access_control_tags", [])
+                        if not any(tag in acl_filter for tag in tags):
+                            continue
+
                     # Get original ID from payload
                     original_id = point.payload.get(ID_FIELD)
                     if original_id:
