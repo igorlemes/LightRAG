@@ -638,7 +638,7 @@ class LightRAG:
                 "source_id",
                 "content",
                 "file_path",
-                "access_control_id",
+                "access_control_tags",
             },
         )
         self.relationships_vdb: BaseVectorStorage = self.vector_db_storage_cls(  # type: ignore
@@ -651,14 +651,14 @@ class LightRAG:
                 "source_id",
                 "content",
                 "file_path",
-                "access_control_id",
+                "access_control_tags",
             },
         )
         self.chunks_vdb: BaseVectorStorage = self.vector_db_storage_cls(  # type: ignore
             namespace=NameSpace.VECTOR_STORE_CHUNKS,
             workspace=self.workspace,
             embedding_func=self.embedding_func,
-            meta_fields={"full_doc_id", "content", "file_path", "access_control_id"},
+            meta_fields={"full_doc_id", "content", "file_path", "access_control_tags"},
         )
 
         # Initialize document status storage
@@ -1139,7 +1139,7 @@ class LightRAG:
         ids: str | list[str] | None = None,
         file_paths: str | list[str] | None = None,
         track_id: str | None = None,
-        access_control_ids: str | list[str] | None = None,
+        access_control_tags: str | list[str] | None = None,
     ) -> str:
         """Sync Insert documents with checkpoint support
 
@@ -1152,7 +1152,7 @@ class LightRAG:
             ids: single string of the document ID or list of unique document IDs, if not provided, MD5 hash IDs will be generated
             file_paths: single string of the file path or list of file paths, used for citation
             track_id: tracking ID for monitoring processing status, if not provided, will be generated
-            access_control_ids: single string of the access control ID or list of access control IDs, used for permissions
+            access_control_tags: single string of the access control tag or list of access control tags, used for permissions
 
         Returns:
             str: tracking ID for monitoring processing status
@@ -1166,7 +1166,7 @@ class LightRAG:
                 ids,
                 file_paths,
                 track_id,
-                access_control_ids=access_control_ids,
+                access_control_tags=access_control_tags,
             )
         )
 
@@ -1178,7 +1178,7 @@ class LightRAG:
         ids: str | list[str] | None = None,
         file_paths: str | list[str] | None = None,
         track_id: str | None = None,
-        access_control_ids: str | list[str] | None = None,
+        access_control_tags: str | list[str] | None = None,
     ) -> str:
         """Async Insert documents with checkpoint support
 
@@ -1191,7 +1191,7 @@ class LightRAG:
             ids: list of unique document IDs, if not provided, MD5 hash IDs will be generated
             file_paths: list of file paths corresponding to each document, used for citation
             track_id: tracking ID for monitoring processing status, if not provided, will be generated
-            access_control_ids: list of access control IDs, if not provided, will be empty
+            access_control_tags: list of access control tags, if not provided, will be empty
 
         Returns:
             str: tracking ID for monitoring processing status
@@ -1201,7 +1201,7 @@ class LightRAG:
             track_id = generate_track_id("insert")
 
         await self.apipeline_enqueue_documents(
-            input, ids, file_paths, track_id, access_control_ids=access_control_ids
+            input, ids, file_paths, track_id, access_control_tags=access_control_tags
         )
         await self.apipeline_process_enqueue_documents(
             split_by_character, split_by_character_only
@@ -1287,7 +1287,7 @@ class LightRAG:
         ids: list[str] | None = None,
         file_paths: str | list[str] | None = None,
         track_id: str | None = None,
-        access_control_ids: str | list[str] | None = None,
+        access_control_tags: str | list[str] | list[list[str]] | None = None,
     ) -> str:
         """
         Pipeline for Processing Documents
@@ -1302,7 +1302,7 @@ class LightRAG:
             ids: list of unique document IDs, if not provided, MD5 hash IDs will be generated
             file_paths: list of file paths corresponding to each document, used for citation
             track_id: tracking ID for monitoring processing status, if not provided, will be generated with "enqueue" prefix
-            access_control_ids: list of access control IDs, if not provided, will be empty
+            access_control_tags: list of access control tags per document. Each element can be a single tag string or a list of tag strings.
 
         Returns:
             str: tracking ID for monitoring processing status
@@ -1310,14 +1310,14 @@ class LightRAG:
         # Generate track_id if not provided
         if track_id is None or track_id.strip() == "":
             track_id = generate_track_id("enqueue")
+        
+        # Normalize input to list
         if isinstance(input, str):
             input = [input]
         if isinstance(ids, str):
             ids = [ids]
         if isinstance(file_paths, str):
             file_paths = [file_paths]
-        if isinstance(access_control_ids, str):
-            access_control_ids = [access_control_ids]
 
         # If file_paths is provided, ensure it matches the number of documents
         if file_paths is not None:
@@ -1331,13 +1331,48 @@ class LightRAG:
             # If no file paths provided, use placeholder
             file_paths = ["unknown_source"] * len(input)
 
-        if access_control_ids is not None:
-            if len(access_control_ids) != len(input):
-                raise ValueError(
-                    "Number of access control IDs must match the number of documents"
-                )
+        # Normalize access_control_tags
+        if access_control_tags is not None:
+            if isinstance(access_control_tags, str):
+                # Single string provided for (presumably) single input
+                if len(input) == 1:
+                    access_control_tags = [[access_control_tags]]
+                else:
+                    raise ValueError("Single access tag string provided for multiple documents")
+            
+            elif isinstance(access_control_tags, list):
+                # Check if it's a list of strings (tags for single doc) or list of lists (tags per doc)
+                if len(input) == 1:
+                    # If input is single doc, treat list[str] as tags for that doc
+                    if all(isinstance(x, str) for x in access_control_tags):
+                         access_control_tags = [access_control_tags]
+                    elif len(access_control_tags) == 1 and isinstance(access_control_tags[0], list):
+                         pass # Already list of list
+                    else:
+                         # It matches input length?
+                         if len(access_control_tags) != 1:
+                             # Ambiguous case: Input len=1, Tags len=N. Is it N tags for 1 doc? Yes.
+                             access_control_tags = [access_control_tags]
+                else:
+                    # Multiple docs. access_control_tags must be list of length len(input)
+                    if len(access_control_tags) != len(input):
+                        raise ValueError(
+                            "Number of access control tag entries must match the number of documents"
+                        )
+                    # Normalize elements
+                    normalized_tags = []
+                    for item in access_control_tags:
+                        if isinstance(item, str):
+                            normalized_tags.append([item])
+                        elif isinstance(item, list):
+                            normalized_tags.append(item)
+                        elif item is None:
+                            normalized_tags.append([])
+                        else:
+                            raise ValueError("Invalid access control tag format")
+                    access_control_tags = normalized_tags
         else:
-            access_control_ids = [""] * len(input)
+            access_control_tags = [[] for _ in range(len(input))]
 
         # 1. Validate ids if provided or generate MD5 hash IDs and remove duplicate contents
         if ids is not None:
@@ -1351,7 +1386,7 @@ class LightRAG:
 
             # Generate contents dict and remove duplicates in one pass
             unique_contents = {}
-            for id_, doc, path, acl in zip(ids, input, file_paths, access_control_ids):
+            for id_, doc, path, acl in zip(ids, input, file_paths, access_control_tags):
                 cleaned_content = sanitize_text_for_encoding(doc)
                 if cleaned_content not in unique_contents:
                     unique_contents[cleaned_content] = (id_, path, acl)
@@ -1361,14 +1396,14 @@ class LightRAG:
                 id_: {
                     "content": content,
                     "file_path": file_path,
-                    "access_control_id": acl,
+                    "access_control_tags": acl,
                 }
                 for content, (id_, file_path, acl) in unique_contents.items()
             }
         else:
             # Clean input text and remove duplicates in one pass
             unique_content_with_paths = {}
-            for doc, path, acl in zip(input, file_paths, access_control_ids):
+            for doc, path, acl in zip(input, file_paths, access_control_tags):
                 cleaned_content = sanitize_text_for_encoding(doc)
                 if cleaned_content not in unique_content_with_paths:
                     unique_content_with_paths[cleaned_content] = (path, acl)
@@ -1378,7 +1413,7 @@ class LightRAG:
                 compute_mdhash_id(content, prefix="doc-"): {
                     "content": content,
                     "file_path": path,
-                    "access_control_id": acl,
+                    "access_control_tags": acl,
                 }
                 for content, (path, acl) in unique_content_with_paths.items()
             }
@@ -1394,9 +1429,9 @@ class LightRAG:
                 "file_path": content_data[
                     "file_path"
                 ],  # Store file path in document status
-                "access_control_id": content_data[
-                    "access_control_id"
-                ],  # Store access control ID in document status
+                "access_control_tags": content_data[
+                    "access_control_tags"
+                ],  # Store access control tags in document status
                 "track_id": track_id,  # Store track_id in document status
             }
             for id_, content_data in contents.items()
@@ -1438,7 +1473,7 @@ class LightRAG:
             doc_id: {
                 "content": contents[doc_id]["content"],
                 "file_path": contents[doc_id]["file_path"],
-                "access_control_id": contents[doc_id]["access_control_id"],
+                "access_control_tags": contents[doc_id]["access_control_tags"],
             }
             for doc_id in new_docs.keys()
         }
@@ -1854,8 +1889,8 @@ class LightRAG:
                                     f"Document content not found in full_docs for doc_id: {doc_id}"
                                 )
                             content = content_data["content"]
-                            access_control_id = content_data.get(
-                                "access_control_id", ""
+                            access_control_tags = content_data.get(
+                                "access_control_tags", []
                             )
 
                             # Call chunking function, supporting both sync and async implementations
@@ -1885,7 +1920,7 @@ class LightRAG:
                                     **dp,
                                     "full_doc_id": doc_id,
                                     "file_path": file_path,  # Add file path to each chunk
-                                    "access_control_id": access_control_id,  # Add access control ID to each chunk
+                                    "access_control_tags": access_control_tags,  # Add access control tags to each chunk
                                     "llm_cache_list": [],  # Initialize empty LLM cache list for each chunk
                                 }
                                 for dp in chunking_result

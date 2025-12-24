@@ -76,7 +76,7 @@ class TextChunkSchema(TypedDict):
     content: str
     full_doc_id: str
     chunk_order_index: int
-    access_control_id: str
+    access_control_tags: list[str]
 
 
 T = TypeVar("T")

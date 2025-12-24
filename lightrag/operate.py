@@ -381,8 +381,11 @@ async def _handle_single_entity_extraction(
     chunk_key: str,
     timestamp: int,
     file_path: str = "unknown_source",
-    access_control_id: str = "",
+    access_control_tags: list[str] = None,
 ):
+    if access_control_tags is None:
+        access_control_tags = []
+
     if len(record_attributes) != 4 or "entity" not in record_attributes[0]:
         if len(record_attributes) > 1 and "entity" in record_attributes[0]:
             logger.warning(
@@ -434,7 +437,7 @@ async def _handle_single_entity_extraction(
             description=entity_description,
             source_id=chunk_key,
             file_path=file_path,
-            access_control_id=access_control_id,
+            access_control_tags=access_control_tags,
             timestamp=timestamp,
         )
 
@@ -455,8 +458,11 @@ async def _handle_single_relationship_extraction(
     chunk_key: str,
     timestamp: int,
     file_path: str = "unknown_source",
-    access_control_id: str = "",
+    access_control_tags: list[str] = None,
 ):
+    if access_control_tags is None:
+        access_control_tags = []
+
     if (
         len(record_attributes) != 5 or "relation" not in record_attributes[0]
     ):  # treat "relationship" and "relation" interchangeable
@@ -474,64 +480,37 @@ async def _handle_single_relationship_extraction(
         target = sanitize_and_normalize_extracted_text(
             record_attributes[2], remove_inner_quotes=True
         )
+        edge_description = sanitize_and_normalize_extracted_text(record_attributes[3])
+        edge_keywords = sanitize_and_normalize_extracted_text(record_attributes[4])
 
-        # Validate entity names after all cleaning steps
-        if not source:
+        if not source or not target or not edge_description:
             logger.info(
-                f"Empty source entity found after sanitization. Original: '{record_attributes[1]}'"
+                f"Empty source, target or description found in relationship extraction. Record: {record_attributes}"
             )
             return None
-
-        if not target:
-            logger.info(
-                f"Empty target entity found after sanitization. Original: '{record_attributes[2]}'"
-            )
-            return None
-
-        if source == target:
-            logger.debug(
-                f"Relationship source and target are the same in: {record_attributes}"
-            )
-            return None
-
-        # Process keywords with same cleaning pipeline
-        edge_keywords = sanitize_and_normalize_extracted_text(
-            record_attributes[3], remove_inner_quotes=True
-        )
-        edge_keywords = edge_keywords.replace("，", ",")
-
-        # Process relationship description with same cleaning pipeline
-        edge_description = sanitize_and_and_normalize_extracted_text(record_attributes[4])
-
-        edge_source_id = chunk_key
-        weight = (
-            float(record_attributes[-1].strip('"').strip("'"))
-            if is_float_regex(record_attributes[-1].strip('"').strip("'"))
-            else 1.0
-        )
 
         return dict(
             src_id=source,
             tgt_id=target,
-            weight=weight,
             description=edge_description,
             keywords=edge_keywords,
-            source_id=edge_source_id,
+            source_id=chunk_key,
             file_path=file_path,
-            access_control_id=access_control_id,
+            access_control_tags=access_control_tags,
             timestamp=timestamp,
         )
 
     except ValueError as e:
-        logger.warning(
+        logger.error(
             f"Relationship extraction failed due to encoding issues in chunk {chunk_key}: {e}"
         )
         return None
     except Exception as e:
-        logger.warning(
+        logger.error(
             f"Relationship extraction failed with unexpected error in chunk {chunk_key}: {e}"
         )
         return None
+
 
 
 async def rebuild_knowledge_from_chunks(
@@ -916,7 +895,7 @@ async def _process_extraction_result(
     chunk_key: str,
     timestamp: int,
     file_path: str = "unknown_source",
-    access_control_id: str = "",
+    access_control_tags: list[str] = None,
     tuple_delimiter: str = "<|#|>",
     completion_delimiter: str = "<|COMPLETE|>",
 ) -> tuple[dict, dict]:
@@ -925,7 +904,7 @@ async def _process_extraction_result(
         result (str): The extraction result to process
         chunk_key (str): The chunk key for source tracking
         file_path (str): The file path for citation
-        access_control_id (str): The access control ID for permissions
+        access_control_tags (list[str]): The access control tags for permissions
         tuple_delimiter (str): Delimiter for tuple fields
         record_delimiter (str): Delimiter for records
         completion_delimiter (str): Delimiter for completion
@@ -934,6 +913,9 @@ async def _process_extraction_result(
     """
     maybe_nodes = defaultdict(list)
     maybe_edges = defaultdict(list)
+
+    if access_control_tags is None:
+        access_control_tags = []
 
     if completion_delimiter not in result:
         logger.warning(
@@ -1001,7 +983,7 @@ async def _process_extraction_result(
 
         # Try to parse as entity
         entity_data = await _handle_single_entity_extraction(
-            record_attributes, chunk_key, timestamp, file_path, access_control_id
+            record_attributes, chunk_key, timestamp, file_path, access_control_tags
         )
         if entity_data is not None:
             truncated_name = _truncate_entity_identifier(
@@ -1016,7 +998,7 @@ async def _process_extraction_result(
 
         # Try to parse as relationship
         relationship_data = await _handle_single_relationship_extraction(
-            record_attributes, chunk_key, timestamp, file_path, access_control_id
+            record_attributes, chunk_key, timestamp, file_path, access_control_tags
         )
         if relationship_data is not None:
             truncated_source = _truncate_entity_identifier(
@@ -1062,8 +1044,8 @@ async def _rebuild_from_extraction_result(
         if chunk_data
         else "unknown_source"
     )
-    access_control_id = (
-        chunk_data.get("access_control_id", "") if chunk_data else ""
+    access_control_tags = (
+        chunk_data.get("access_control_tags", []) if chunk_data else []
     )
 
     # Call the shared processing function
@@ -1072,7 +1054,7 @@ async def _rebuild_from_extraction_result(
         chunk_id,
         timestamp,
         file_path,
-        access_control_id=access_control_id,
+        access_control_tags=access_control_tags,
         tuple_delimiter=PROMPTS["DEFAULT_TUPLE_DELIMITER"],
         completion_delimiter=PROMPTS["DEFAULT_COMPLETION_DELIMITER"],
     )
@@ -1619,15 +1601,20 @@ async def _merge_nodes_then_upsert(
 
     # 1. Get existing node data from knowledge graph
     already_node = await knowledge_graph_inst.get_node(entity_name)
-    already_access_control_ids = []
+    already_access_control_tags = []
     if already_node:
         already_entity_types.append(already_node["entity_type"])
         already_source_ids.extend(already_node["source_id"].split(GRAPH_FIELD_SEP))
         already_file_paths.extend(already_node["file_path"].split(GRAPH_FIELD_SEP))
         already_description.extend(already_node["description"].split(GRAPH_FIELD_SEP))
-        already_access_control_ids.extend(
-            already_node.get("access_control_id", "").split(GRAPH_FIELD_SEP)
-        )
+        # Handle access_control_tags (stored as list property in Neo4j)
+        if already_node.get("access_control_tags"):
+            # If it's a list, extend. If it's a string (legacy), append.
+            tags = already_node["access_control_tags"]
+            if isinstance(tags, list):
+                already_access_control_tags.extend(tags)
+            elif isinstance(tags, str):
+                already_access_control_tags.append(tags)
 
     new_source_ids = [dp["source_id"] for dp in nodes_data if dp.get("source_id")]
 
@@ -1807,12 +1794,16 @@ async def _merge_nodes_then_upsert(
     # Finalize file_path
     file_path = GRAPH_FIELD_SEP.join(file_paths_list)
 
-    # Merge access_control_ids
-    new_acl_ids = [
-        dp["access_control_id"] for dp in nodes_data if dp.get("access_control_id")
-    ]
-    all_acl_ids = list(set(filter(None, already_access_control_ids + new_acl_ids)))
-    access_control_id = GRAPH_FIELD_SEP.join(all_acl_ids)
+    # Merge access_control_tags
+    new_tags = []
+    for dp in nodes_data:
+        tags = dp.get("access_control_tags", [])
+        if isinstance(tags, list):
+            new_tags.extend(tags)
+        elif isinstance(tags, str):
+            new_tags.append(tags)
+            
+    access_control_tags = list(set(filter(None, already_access_control_tags + new_tags)))
 
     # 10.Log based on actual LLM usage
     num_fragment = len(description_list)
@@ -1859,7 +1850,7 @@ async def _merge_nodes_then_upsert(
         description=description,
         source_id=source_id,
         file_path=file_path,
-        access_control_id=access_control_id,
+        access_control_tags=access_control_tags,
         created_at=int(time.time()),
         truncate=truncation_info,
     )
@@ -1914,7 +1905,7 @@ async def _merge_edges_then_upsert(
     already_description = []
     already_keywords = []
     already_file_paths = []
-    already_access_control_ids = []
+    already_access_control_tags = []
 
     # 1. Get existing edge data from graph storage
     if await knowledge_graph_inst.has_edge(src_id, tgt_id):
@@ -1936,11 +1927,13 @@ async def _merge_edges_then_upsert(
                     already_edge["file_path"].split(GRAPH_FIELD_SEP)
                 )
 
-            # Get access_control_id with empty string default if missing or None
-            if already_edge.get("access_control_id") is not None:
-                already_access_control_ids.extend(
-                    already_edge["access_control_id"].split(GRAPH_FIELD_SEP)
-                )
+            # Get access_control_tags
+            if already_edge.get("access_control_tags"):
+                tags = already_edge["access_control_tags"]
+                if isinstance(tags, list):
+                    already_access_control_tags.extend(tags)
+                elif isinstance(tags, str):
+                    already_access_control_tags.append(tags)
 
             # Get description with empty string default if missing or None
             if already_edge.get("description") is not None:
@@ -2155,12 +2148,16 @@ async def _merge_edges_then_upsert(
     # Finalize file_path
     file_path = GRAPH_FIELD_SEP.join(file_paths_list)
 
-    # Merge access_control_ids
-    new_acl_ids = [
-        dp["access_control_id"] for dp in edges_data if dp.get("access_control_id")
-    ]
-    all_acl_ids = list(set(filter(None, already_access_control_ids + new_acl_ids)))
-    access_control_id = GRAPH_FIELD_SEP.join(all_acl_ids)
+    # Merge access_control_tags
+    new_tags = []
+    for dp in edges_data:
+        tags = dp.get("access_control_tags", [])
+        if isinstance(tags, list):
+            new_tags.extend(tags)
+        elif isinstance(tags, str):
+            new_tags.append(tags)
+            
+    access_control_tags = list(set(filter(None, already_access_control_tags + new_tags)))
 
     # 10.Log based on actual LLM usage
 
@@ -2392,7 +2389,7 @@ async def _merge_edges_then_upsert(
         weight=weight,
         source_id=source_id,
         file_path=file_path,
-        access_control_id=access_control_id,
+        access_control_tags=access_control_tags,
         created_at=int(time.time()),
         truncate=truncation_info,
     )
@@ -2866,8 +2863,8 @@ async def extract_entities(
         content = chunk_dp["content"]
         # Get file path from chunk data or use default
         file_path = chunk_dp.get("file_path", "unknown_source")
-        # Get access control ID from chunk data
-        access_control_id = chunk_dp.get("access_control_id", "")
+        # Get access control tags from chunk data
+        access_control_tags = chunk_dp.get("access_control_tags", [])
 
         # Create cache keys collector for batch processing
         cache_keys_collector = []
@@ -2899,13 +2896,13 @@ async def extract_entities(
             entity_extraction_user_prompt, final_result
         )
 
-        # Process initial extraction with file path and access control ID
+        # Process initial extraction with file path and access control tags
         maybe_nodes, maybe_edges = await _process_extraction_result(
             final_result,
             chunk_key,
             timestamp,
             file_path,
-            access_control_id=access_control_id,
+            access_control_tags=access_control_tags,
             tuple_delimiter=context_base["tuple_delimiter"],
             completion_delimiter=context_base["completion_delimiter"],
         )
@@ -2923,13 +2920,13 @@ async def extract_entities(
                 cache_keys_collector=cache_keys_collector,
             )
 
-            # Process gleaning result separately with file path and access control ID
+            # Process gleaning result separately with file path and access control tags
             glean_nodes, glean_edges = await _process_extraction_result(
                 glean_result,
                 chunk_key,
                 timestamp,
                 file_path,
-                access_control_id=access_control_id,
+                access_control_tags=access_control_tags,
                 tuple_delimiter=context_base["tuple_delimiter"],
                 completion_delimiter=context_base["completion_delimiter"],
             )
