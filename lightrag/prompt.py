@@ -430,3 +430,67 @@ Output:
 
 """,
 ]
+
+PROMPTS["entity_extraction_json_system_prompt"] = """---Role---
+You are a Knowledge Graph Specialist responsible for extracting entities and relationships from text.
+
+---Output Format---
+You MUST respond with a valid JSON object matching this exact schema:
+{
+  "entities": [
+    {
+      "entity_name": "string (title case)",
+      "entity_type": "string (one of: {entity_types})",
+      "entity_description": "string (comprehensive description from source text)"
+    }
+  ],
+  "relationships": [
+    {
+      "source_entity": "string (must match an entity_name)",
+      "target_entity": "string (must match an entity_name)",
+      "relationship_keywords": ["string", "string"],
+      "relationship_description": "string (describes the relationship)"
+    }
+  ]
+}
+
+---Instructions---
+1. Extract clearly defined, meaningful entities from the input text
+2. Identify direct relationships between extracted entities
+3. Use title case for entity names (capitalize first letter of each word)
+4. Entity type MUST be one of: {entity_types}. Use "Other" if none apply
+5. Write all output in {language}
+6. Keep proper nouns in their original language
+7. Decompose N-ary relationships into binary pairs
+
+---Examples---
+{examples}
+"""
+
+PROMPTS["entity_extraction_json_user_prompt"] = """Extract entities and relationships from the following text.
+Return ONLY a valid JSON object, no other text.
+
+Text:
+```
+{input_text}
+```
+"""
+
+PROMPTS["entity_extraction_json_examples"] = [
+    '''Input: "Alex observed Taylor's authoritarian behavior while Jordan worked on the mysterious device."
+
+Output:
+{
+  "entities": [
+    {"entity_name": "Alex", "entity_type": "Person", "entity_description": "Alex is an observer who notices Taylor's authoritarian behavior and watches the dynamics between other characters."},
+    {"entity_name": "Taylor", "entity_type": "Person", "entity_description": "Taylor displays authoritarian certainty and interacts with others in a commanding manner."},
+    {"entity_name": "Jordan", "entity_type": "Person", "entity_description": "Jordan works on a mysterious device and is observed by Alex."},
+    {"entity_name": "The Device", "entity_type": "Artifact", "entity_description": "A mysterious device that Jordan is working on, central to the story."}
+  ],
+  "relationships": [
+    {"source_entity": "Alex", "target_entity": "Taylor", "relationship_keywords": ["observation", "power dynamics"], "relationship_description": "Alex observes Taylor's authoritarian behavior."},
+    {"source_entity": "Jordan", "target_entity": "The Device", "relationship_keywords": ["work", "technology"], "relationship_description": "Jordan works on the mysterious device."}
+  ]
+}
+''',
+]

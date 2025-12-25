@@ -773,6 +773,8 @@ class DocProcessingStatus:
     """Additional metadata"""
     multimodal_processed: bool | None = field(default=None, repr=False)
     """Internal field: indicates if multimodal processing is complete. Not shown in repr() but accessible for debugging."""
+    access_control_tags: list[str] | None = field(default=None)
+    """List of access control tags for the document"""
 
     def __post_init__(self):
         """

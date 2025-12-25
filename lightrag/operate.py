@@ -65,6 +65,7 @@ from lightrag.constants import (
     DEFAULT_MAX_FILE_PATHS,
     DEFAULT_ENTITY_NAME_MAX_LENGTH,
 )
+from lightrag.types import EntityExtractionResult, KeywordExtractionResult
 from lightrag.kg.shared_storage import get_storage_keyed_lock
 import time
 from dotenv import load_dotenv
@@ -888,6 +889,92 @@ async def _get_cached_extraction_results(
         f"Found {valid_entries} valid cache entries, {len(sorted_cached_results)} chunks with results"
     )
     return sorted_cached_results  # each item: list(extraction_result, create_time)
+
+
+async def _process_extraction_result_structured(
+    result: str,
+    chunk_key: str,
+    timestamp: int,
+    file_path: str = "unknown_source",
+    access_control_tags: list[str] = None,
+) -> tuple[dict, dict]:
+    """
+    Process structured JSON extraction result.
+    
+    This replaces the delimiter-based _process_extraction_result function
+    with proper JSON schema validation.
+    """
+    if access_control_tags is None:
+        access_control_tags = []
+    
+    maybe_nodes = defaultdict(list)
+    maybe_edges = defaultdict(list)
+    
+    try:
+        # Parse JSON (with repair fallback)
+        try:
+            data = json.loads(result)
+        except json.JSONDecodeError:
+            data = json_repair.loads(result)
+        
+        # Validate against schema
+        extraction = EntityExtractionResult.model_validate(data)
+        
+        # Process entities
+        for entity in extraction.entities:
+            entity_name = _truncate_entity_identifier(
+                entity.entity_name,
+                DEFAULT_ENTITY_NAME_MAX_LENGTH,
+                chunk_key,
+                "Entity name",
+            )
+            
+            entity_data = {
+                "entity_name": entity_name,
+                "entity_type": entity.entity_type,
+                "description": entity.entity_description,
+                "source_id": chunk_key,
+                "file_path": file_path,
+                "access_control_tags": access_control_tags,
+                "created_at": timestamp,
+            }
+            maybe_nodes[entity_name].append(entity_data)
+        
+        # Process relationships
+        for rel in extraction.relationships:
+            src_id = _truncate_entity_identifier(
+                rel.source_entity,
+                DEFAULT_ENTITY_NAME_MAX_LENGTH,
+                chunk_key,
+                "Relation entity",
+            )
+            tgt_id = _truncate_entity_identifier(
+                rel.target_entity,
+                DEFAULT_ENTITY_NAME_MAX_LENGTH,
+                chunk_key,
+                "Relation entity",
+            )
+            
+            relationship_data = {
+                "src_id": src_id,
+                "tgt_id": tgt_id,
+                "keywords": rel.relationship_keywords,
+                "description": rel.relationship_description,
+                "source_id": chunk_key,
+                "file_path": file_path,
+                "access_control_tags": access_control_tags,
+                "created_at": timestamp,
+                "weight": 1.0, 
+            }
+            maybe_edges[(src_id, tgt_id)].append(relationship_data)
+        
+    except Exception as e:
+        logger.warning(
+            f"{chunk_key}: Failed to parse structured extraction result: {e}"
+        )
+        return dict(), dict()
+    
+    return dict(maybe_nodes), dict(maybe_edges)
 
 
 async def _process_extraction_result(
@@ -2827,16 +2914,16 @@ async def extract_entities(
         "entity_types", DEFAULT_ENTITY_TYPES
     )
 
-    examples = "\n".join(PROMPTS["entity_extraction_examples"])
+    examples = "\n".join(PROMPTS["entity_extraction_json_examples"])
 
-    example_context_base = dict(
-        tuple_delimiter=PROMPTS["DEFAULT_TUPLE_DELIMITER"],
-        completion_delimiter=PROMPTS["DEFAULT_COMPLETION_DELIMITER"],
-        entity_types=", ".join(entity_types),
-        language=language,
-    )
-    # add example's format
-    examples = examples.format(**example_context_base)
+    # example_context_base = dict(
+    #     tuple_delimiter=PROMPTS["DEFAULT_TUPLE_DELIMITER"],
+    #     completion_delimiter=PROMPTS["DEFAULT_COMPLETION_DELIMITER"],
+    #     entity_types=", ".join(entity_types),
+    #     language=language,
+    # )
+    # # add example's format
+    # examples = examples.format(**example_context_base)
 
     context_base = dict(
         tuple_delimiter=PROMPTS["DEFAULT_TUPLE_DELIMITER"],
@@ -2872,15 +2959,16 @@ async def extract_entities(
         # Get initial extraction
         # Format system prompt without input_text for each chunk (enables OpenAI prompt caching across chunks)
         entity_extraction_system_prompt = PROMPTS[
-            "entity_extraction_system_prompt"
+            "entity_extraction_json_system_prompt"
         ].format(**context_base)
         # Format user prompts with input_text for each chunk
-        entity_extraction_user_prompt = PROMPTS["entity_extraction_user_prompt"].format(
+        entity_extraction_user_prompt = PROMPTS["entity_extraction_json_user_prompt"].format(
             **{**context_base, "input_text": content}
         )
-        entity_continue_extraction_user_prompt = PROMPTS[
-            "entity_continue_extraction_user_prompt"
-        ].format(**{**context_base, "input_text": content})
+        # Gleaning disabled for JSON mode for now
+        # entity_continue_extraction_user_prompt = PROMPTS[
+        #     "entity_continue_extraction_user_prompt"
+        # ].format(**{**context_base, "input_text": content})
 
         final_result, timestamp = await use_llm_func_with_cache(
             entity_extraction_user_prompt,
@@ -2890,6 +2978,7 @@ async def extract_entities(
             cache_type="extract",
             chunk_id=chunk_key,
             cache_keys_collector=cache_keys_collector,
+            response_schema=EntityExtractionResult,
         )
 
         history = pack_user_ass_to_openai_messages(
@@ -2897,18 +2986,16 @@ async def extract_entities(
         )
 
         # Process initial extraction with file path and access control tags
-        maybe_nodes, maybe_edges = await _process_extraction_result(
+        maybe_nodes, maybe_edges = await _process_extraction_result_structured(
             final_result,
             chunk_key,
             timestamp,
             file_path,
             access_control_tags=access_control_tags,
-            tuple_delimiter=context_base["tuple_delimiter"],
-            completion_delimiter=context_base["completion_delimiter"],
         )
 
         # Process additional gleaning results only 1 time when entity_extract_max_gleaning is greater than zero.
-        if entity_extract_max_gleaning > 0:
+        if False and entity_extract_max_gleaning > 0:
             glean_result, timestamp = await use_llm_func_with_cache(
                 entity_continue_extraction_user_prompt,
                 use_llm_func,
@@ -3353,7 +3440,7 @@ async def extract_keywords_only(
         # Apply higher priority (5) to query relation LLM function
         use_model_func = partial(use_model_func, _priority=5)
 
-    result = await use_model_func(kw_prompt, keyword_extraction=True)
+    result = await use_model_func(kw_prompt, keyword_extraction=True, response_schema=KeywordExtractionResult)
 
     # 5. Parse out JSON from the LLM response
     result = remove_think_tags(result)

@@ -26,4 +26,23 @@ class KnowledgeGraphEdge(BaseModel):
 class KnowledgeGraph(BaseModel):
     nodes: list[KnowledgeGraphNode] = []
     edges: list[KnowledgeGraphEdge] = []
-    is_truncated: bool = False
+
+class ExtractedEntity(BaseModel):
+    entity_name: str
+    entity_type: str
+    entity_description: str
+
+class ExtractedRelationship(BaseModel):
+    source_entity: str
+    target_entity: str
+    relationship_keywords: list[str]
+    relationship_description: str
+
+
+class EntityExtractionResult(BaseModel):
+    entities: list[ExtractedEntity]
+    relationships: list[ExtractedRelationship]
+
+class KeywordExtractionResult(BaseModel):
+    high_level_keywords: list[str]
+    low_level_keywords: list[str]

@@ -524,6 +524,8 @@ class LightRAG:
         # Init Embedding
         # Step 1: Capture embedding_func and max_token_size before applying rate_limit decorator
         original_embedding_func = self.embedding_func
+        original_llm_model_func = self.llm_model_func
+        
         embedding_max_token_size = None
         if self.embedding_func and hasattr(self.embedding_func, "max_token_size"):
             embedding_max_token_size = self.embedding_func.max_token_size
@@ -533,9 +535,19 @@ class LightRAG:
         self.embedding_token_limit = embedding_max_token_size
 
         # Fix global_config now
+        # Temporarily unset unpickleable objects to avoid asdict deepcopy errors
+        self.embedding_func = None
+        self.llm_model_func = None
+        
         global_config = asdict(self)
-        # Restore original EmbeddingFunc object (asdict converts it to dict)
+        
+        # Restore original objects
+        self.embedding_func = original_embedding_func
+        self.llm_model_func = original_llm_model_func
+        
+        # Update global_config with original objects
         global_config["embedding_func"] = original_embedding_func
+        global_config["llm_model_func"] = original_llm_model_func
         
         # Merge addon_params into global_config
         if self.addon_params:
