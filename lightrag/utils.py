@@ -502,6 +502,10 @@ class EmbeddingFunc:
         # Call the actual embedding function
         result = await self.func(*args, **kwargs)
 
+        # Ensure result is a numpy array for .size access
+        if isinstance(result, list):
+            result = np.array(result)
+
         # Validate embedding dimensions using total element count
         total_elements = result.size  # Total number of elements in the numpy array
         expected_dim = self.embedding_dim
@@ -1943,6 +1947,7 @@ async def use_llm_func_with_cache(
     cache_type: str = "extract",
     chunk_id: str | None = None,
     cache_keys_collector: list = None,
+    **kwargs: Any,
 ) -> tuple[str, int]:
     """Call LLM function with cache support and text sanitization
 
@@ -1994,6 +1999,11 @@ async def use_llm_func_with_cache(
             prompt_parts.append(safe_system_prompt)
         if history:
             prompt_parts.append(history)
+        # Include kwargs in hash to ensure different schemas get different cache keys
+        if kwargs:
+            # We sort keys to ensure stable hasing
+            for key in sorted(kwargs.keys()):
+                 prompt_parts.append(f"{key}:{str(kwargs[key])}")
         _prompt = "\n".join(prompt_parts)
 
         arg_hash = compute_args_hash(_prompt)
@@ -2020,14 +2030,16 @@ async def use_llm_func_with_cache(
         statistic_data["llm_call"] += 1
 
         # Call LLM with sanitized input
-        kwargs = {}
+        call_kwargs = {}
         if safe_history_messages:
-            kwargs["history_messages"] = safe_history_messages
+            call_kwargs["history_messages"] = safe_history_messages
         if max_tokens is not None:
-            kwargs["max_tokens"] = max_tokens
+            call_kwargs["max_tokens"] = max_tokens
+        # Update with additional kwargs (like response_schema)
+        call_kwargs.update(kwargs)
 
         res: str = await use_llm_func(
-            safe_user_prompt, system_prompt=safe_system_prompt, **kwargs
+            safe_user_prompt, system_prompt=safe_system_prompt, **call_kwargs
         )
 
         res = remove_think_tags(res)
