@@ -2688,15 +2688,42 @@ async def apply_rerank_if_enabled(
             if isinstance(rerank_results[0], dict) and "index" in rerank_results[0]:
                 # New format: [{"index": 0, "relevance_score": 0.85}, ...]
                 reranked_docs = []
-                for result in rerank_results:
-                    index = result["index"]
-                    relevance_score = result["relevance_score"]
 
-                    # Get original document and add rerank score
-                    if 0 <= index < len(retrieved_docs):
-                        doc = retrieved_docs[index].copy()
-                        doc["rerank_score"] = relevance_score
-                        reranked_docs.append(doc)
+                # Create a mapping from index to rerank score
+                rerank_score_map = {
+                    r["index"]: r["relevance_score"] for r in rerank_results
+                }
+
+                # Log score distribution for debugging
+                if rerank_score_map:
+                    scores = list(rerank_score_map.values())
+                    logger.debug(
+                        f"Rerank score distribution: min={min(scores):.4f}, "
+                        f"max={max(scores):.4f}, avg={sum(scores) / len(scores):.4f}"
+                    )
+
+                for idx, doc in enumerate(retrieved_docs):
+                    if idx in rerank_score_map:
+                        doc_copy = doc.copy()
+                        relevance_score = rerank_score_map[idx]
+                        doc_copy["rerank_score"] = relevance_score
+
+                        # Also preserve original distance for hybrid scoring
+                        original_distance = doc.get("distance", 0.0)
+                        doc_copy["original_distance"] = original_distance
+
+                        # Compute hybrid score: combines semantic (rerank) with lexical (distance)
+                        # This helps when reranker fails on exact matches
+                        # Weight: 70% rerank, 30% vector similarity
+                        hybrid_score = (0.7 * relevance_score) + (
+                            0.3 * original_distance
+                        )
+                        doc_copy["hybrid_score"] = hybrid_score
+
+                        reranked_docs.append(doc_copy)
+
+                # Sort by rerank_score (not hybrid - let caller decide)
+                reranked_docs.sort(key=lambda x: x.get("rerank_score", 0), reverse=True)
 
                 logger.info(
                     f"Successfully reranked: {len(reranked_docs)} chunks from {len(retrieved_docs)} original chunks"
@@ -2713,6 +2740,169 @@ async def apply_rerank_if_enabled(
     except Exception as e:
         logger.error(f"Error during reranking: {e}, using original chunks")
         return retrieved_docs
+
+
+def aggregate_chunks_by_document(
+    reranked_chunks: list[dict],
+    doc_id_field: str = "file_path",
+    snippet_max_length: int = 300,
+) -> list[dict]:
+    """
+    Aggregate reranked chunks by document, keeping the best chunk per document.
+
+    This function groups chunks by their source document and returns one entry
+    per document with the highest scoring chunk's information, including a snippet.
+
+    Args:
+        reranked_chunks: List of chunks with rerank_score already applied
+        doc_id_field: Field to use for document grouping
+            ("file_path", "source_id", or custom field)
+        snippet_max_length: Maximum length for the best chunk snippet
+
+    Returns:
+        List of document results, each containing:
+        - All fields from the best chunk
+        - rerank_score: Score of the best chunk
+        - best_chunk_snippet: Snippet from the most relevant chunk
+        - best_chunk_content: Full content of the best chunk
+        - chunk_count: Number of chunks from this document
+    """
+    if not reranked_chunks:
+        return []
+
+    # Group chunks by document
+    doc_chunks: dict[str, list[dict]] = {}
+
+    for chunk in reranked_chunks:
+        # Try multiple possible document ID fields
+        doc_id = (
+            chunk.get(doc_id_field)
+            or chunk.get("file_path")
+            or chunk.get("source_id")
+            or chunk.get("document_id")
+            or "unknown"
+        )
+
+        if doc_id not in doc_chunks:
+            doc_chunks[doc_id] = []
+        doc_chunks[doc_id].append(chunk)
+
+    # For each document, find the best scoring chunk
+    aggregated_results = []
+
+    for doc_id, chunks in doc_chunks.items():
+        # Sort chunks by rerank_score (descending)
+        sorted_chunks = sorted(
+            chunks,
+            key=lambda x: x.get("rerank_score", 0.0),
+            reverse=True,
+        )
+
+        # Get the best chunk
+        best_chunk = sorted_chunks[0]
+        best_score = best_chunk.get("rerank_score", 0.0)
+
+        # Extract content for snippet
+        content = (
+            best_chunk.get("content")
+            or best_chunk.get("text")
+            or best_chunk.get("chunk_content")
+            or ""
+        )
+
+        # Create snippet (truncate if needed)
+        snippet = content[:snippet_max_length]
+        if len(content) > snippet_max_length:
+            # Try to cut at a word boundary
+            last_space = snippet.rfind(" ")
+            if last_space > snippet_max_length * 0.7:
+                snippet = snippet[:last_space]
+            snippet += "..."
+
+        # Create aggregated result with document-level info
+        result = best_chunk.copy()
+        result["rerank_score"] = best_score
+        result["best_chunk_snippet"] = snippet
+        result["best_chunk_content"] = content
+        result["chunk_count"] = len(chunks)
+        result["document_id"] = doc_id
+
+        # Also include all chunk scores for transparency
+        result["all_chunk_scores"] = [c.get("rerank_score", 0.0) for c in sorted_chunks]
+
+        aggregated_results.append(result)
+
+    # Sort by best chunk score (descending)
+    aggregated_results.sort(
+        key=lambda x: x.get("rerank_score", 0.0),
+        reverse=True,
+    )
+
+    logger.info(
+        f"Aggregated {len(reranked_chunks)} chunks into "
+        f"{len(aggregated_results)} documents"
+    )
+
+    return aggregated_results
+
+
+async def apply_rerank_with_document_aggregation(
+    query: str,
+    retrieved_docs: list[dict],
+    global_config: dict,
+    enable_rerank: bool = True,
+    top_n: int = None,
+    doc_id_field: str = "file_path",
+    snippet_max_length: int = 300,
+) -> list[dict]:
+    """
+    Apply reranking and aggregate by document, returning best chunk per document.
+
+    This is a higher-level function that:
+    1. Reranks all chunks
+    2. Groups them by source document
+    3. Returns one result per document with the best chunk info
+
+    Args:
+        query: The search query
+        retrieved_docs: List of retrieved chunks
+        global_config: Global configuration with rerank settings
+        enable_rerank: Whether to enable reranking
+        top_n: Number of top documents to return (after aggregation)
+        doc_id_field: Field to group chunks by document
+        snippet_max_length: Max length for best chunk snippets
+
+    Returns:
+        List of documents with best chunk info and snippets
+    """
+    # First, rerank all chunks
+    reranked_chunks = await apply_rerank_if_enabled(
+        query=query,
+        retrieved_docs=retrieved_docs,
+        global_config=global_config,
+        enable_rerank=enable_rerank,
+        top_n=None,  # Don't limit yet - we need all chunks for aggregation
+    )
+
+    if not enable_rerank:
+        # If rerank is disabled, still aggregate by document
+        # but use original order/score
+        for i, chunk in enumerate(reranked_chunks):
+            if "rerank_score" not in chunk:
+                chunk["rerank_score"] = 1.0 - (i * 0.001)  # Preserve order
+
+    # Aggregate chunks by document
+    aggregated = aggregate_chunks_by_document(
+        reranked_chunks,
+        doc_id_field=doc_id_field,
+        snippet_max_length=snippet_max_length,
+    )
+
+    # Apply top_n limit after aggregation
+    if top_n is not None and len(aggregated) > top_n:
+        aggregated = aggregated[:top_n]
+
+    return aggregated
 
 
 async def process_chunks_unified(
@@ -3267,6 +3457,19 @@ def convert_to_user_format(
 
     # Convert chunks format (chunks already contain complete data)
     formatted_chunks = []
+
+    # Debug: Check if input chunks have rerank scores
+    chunks_with_rerank = sum(1 for c in chunks if c.get("rerank_score") is not None)
+    if chunks_with_rerank > 0:
+        logger.info(
+            f"[convert_to_user_format] Input chunks with rerank_score: {chunks_with_rerank}/{len(chunks)}"
+        )
+        # Show a sample
+        for c in chunks[:3]:
+            logger.info(
+                f"  Sample chunk keys: {list(c.keys())}, rerank_score={c.get('rerank_score')}, hybrid_score={c.get('hybrid_score')}"
+            )
+
     for i, chunk in enumerate(chunks):
         chunk_data = {
             "reference_id": chunk.get("reference_id", ""),
@@ -3275,7 +3478,13 @@ def convert_to_user_format(
             "full_doc_id": chunk.get("full_doc_id", ""),
             "chunk_id": chunk.get("chunk_id", ""),
             "distance": chunk.get("distance", 0.0),
+            # Reranking scores - preserve if present
+            "rerank_score": chunk.get("rerank_score"),
+            "hybrid_score": chunk.get("hybrid_score"),
+            "original_distance": chunk.get("original_distance"),
         }
+        # Remove None values to keep response clean
+        chunk_data = {k: v for k, v in chunk_data.items() if v is not None}
         formatted_chunks.append(chunk_data)
 
     logger.debug(

@@ -1,17 +1,18 @@
 from __future__ import annotations
 
 import os
+from typing import Any, Dict, List, Optional, Tuple
+
 import aiohttp
-from typing import Any, List, Dict, Optional, Tuple
+from dotenv import load_dotenv
 from tenacity import (
     retry,
+    retry_if_exception_type,
     stop_after_attempt,
     wait_exponential,
-    retry_if_exception_type,
 )
-from .utils import logger
 
-from dotenv import load_dotenv
+from .utils import logger
 
 # use the .env that is inside the current folder
 # allows to use different .env file for each lightrag instance
@@ -513,6 +514,181 @@ async def ali_rerank(
     )
 
 
+@retry(
+    stop=stop_after_attempt(3),
+    wait=wait_exponential(multiplier=1, min=4, max=60),
+    retry=(
+        retry_if_exception_type(aiohttp.ClientError)
+        | retry_if_exception_type(aiohttp.ClientResponseError)
+    ),
+)
+async def deepinfra_rerank(
+    query: str,
+    documents: List[str],
+    top_n: Optional[int] = None,
+    api_key: Optional[str] = None,
+    model: str = "Qwen/Qwen3-Reranker-0.6B",
+    base_url: Optional[str] = None,
+    extra_body: Optional[Dict[str, Any]] = None,
+    enable_chunking: bool = False,
+    max_tokens_per_doc: int = 8192,
+) -> List[Dict[str, Any]]:
+    """
+    Rerank documents using DeepInfra's reranker API.
+
+    DeepInfra uses a unique API format:
+    - Request: {"queries": ["..."], "documents": ["..."]}
+    - Response: {"scores": [0.1, 0.2, ...]}
+
+    Args:
+        query: The search query
+        documents: List of strings to rerank
+        top_n: Number of top results to return (applied after scoring)
+        api_key: DeepInfra API key (defaults to DEEPINFRA_API_KEY env var)
+        model: rerank model name (default: Qwen/Qwen3-Reranker-0.6B)
+        base_url: API endpoint (auto-constructed from model if not provided)
+        extra_body: Additional body parameters for http request
+        enable_chunking: Whether to chunk documents exceeding max_tokens_per_doc
+        max_tokens_per_doc: Maximum tokens per document for chunking (default: 8192)
+
+    Returns:
+        List of dictionary of ["index": int, "relevance_score": float]
+        Sorted by relevance_score in descending order.
+
+    Example:
+        >>> results = await deepinfra_rerank(
+        ...     query="What is the capital of France?",
+        ...     documents=["Paris is the capital of France.", "Berlin is in Germany."],
+        ...     top_n=2,
+        ... )
+        >>> for r in results:
+        ...     print(f"Index: {r['index']}, Score: {r['relevance_score']:.4f}")
+    """
+    if api_key is None:
+        api_key = os.getenv("DEEPINFRA_API_KEY") or os.getenv("RERANK_BINDING_API_KEY")
+
+    if not api_key:
+        raise ValueError(
+            "DeepInfra API key is required. Set DEEPINFRA_API_KEY or RERANK_BINDING_API_KEY environment variable."
+        )
+
+    # Construct base_url from model if not provided
+    if base_url is None:
+        base_url = f"https://api.deepinfra.com/v1/inference/{model}"
+
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+    }
+
+    # Handle document chunking if enabled
+    original_documents = documents
+    doc_indices = None
+
+    if enable_chunking:
+        documents, doc_indices = chunk_documents_for_rerank(
+            documents, max_tokens=max_tokens_per_doc
+        )
+        logger.debug(
+            f"Chunked {len(original_documents)} documents into {len(documents)} chunks"
+        )
+
+    # DeepInfra format: queries is an array, documents is an array
+    # Each query is scored against all documents
+    payload = {
+        "queries": [query],
+        "documents": documents,
+    }
+
+    # Add extra parameters if provided
+    if extra_body:
+        payload.update(extra_body)
+
+    logger.debug(
+        f"DeepInfra rerank request: {len(documents)} documents, model: {model}"
+    )
+
+    async with aiohttp.ClientSession() as session:
+        async with session.post(base_url, headers=headers, json=payload) as response:
+            if response.status != 200:
+                error_text = await response.text()
+                content_type = response.headers.get("content-type", "").lower()
+                is_html_error = (
+                    error_text.strip().startswith("<!DOCTYPE html>")
+                    or "text/html" in content_type
+                )
+                if is_html_error:
+                    if response.status == 502:
+                        clean_error = "Bad Gateway (502) - DeepInfra rerank service temporarily unavailable."
+                    elif response.status == 503:
+                        clean_error = "Service Unavailable (503) - DeepInfra rerank service is temporarily overloaded."
+                    elif response.status == 504:
+                        clean_error = "Gateway Timeout (504) - DeepInfra rerank service request timed out."
+                    else:
+                        clean_error = (
+                            f"HTTP {response.status} - DeepInfra rerank service error."
+                        )
+                else:
+                    clean_error = error_text
+                logger.error(
+                    f"DeepInfra rerank API error {response.status}: {clean_error}"
+                )
+                raise aiohttp.ClientResponseError(
+                    request_info=response.request_info,
+                    history=response.history,
+                    status=response.status,
+                    message=f"DeepInfra rerank API error: {clean_error}",
+                )
+
+            response_json = await response.json()
+
+            # DeepInfra returns {"scores": [0.1, 0.2, ...]}
+            scores = response_json.get("scores", [])
+
+            if not scores:
+                logger.warning("DeepInfra rerank API returned empty scores")
+                return []
+
+            if len(scores) != len(documents):
+                logger.warning(
+                    f"Score count ({len(scores)}) doesn't match document count ({len(documents)})"
+                )
+
+            # Log score distribution for debugging
+            if scores:
+                min_score = min(scores)
+                max_score = max(scores)
+                avg_score = sum(scores) / len(scores)
+                logger.debug(
+                    f"DeepInfra rerank scores: min={min_score:.4f}, max={max_score:.4f}, "
+                    f"avg={avg_score:.4f}, count={len(scores)}"
+                )
+
+            # Convert to standardized format with index and relevance_score
+            standardized_results = [
+                {"index": idx, "relevance_score": score}
+                for idx, score in enumerate(scores)
+            ]
+
+            # Sort by relevance score (descending)
+            standardized_results.sort(key=lambda x: x["relevance_score"], reverse=True)
+
+            # Aggregate chunk scores back to original documents if chunking was enabled
+            if enable_chunking and doc_indices:
+                standardized_results = aggregate_chunk_scores(
+                    standardized_results,
+                    doc_indices,
+                    len(original_documents),
+                    aggregation="max",
+                )
+
+            # Apply top_n limit
+            if top_n is not None and len(standardized_results) > top_n:
+                standardized_results = standardized_results[:top_n]
+
+            return standardized_results
+
+
 """Please run this test as a module:
 python -m lightrag.rerank
 """
@@ -573,5 +749,20 @@ if __name__ == "__main__":
                 print(f"Document: {docs[item['index']]}")
         except Exception as e:
             print(f"Aliyun Error: {e}")
+
+        # Test DeepInfra rerank
+        try:
+            print("\n=== DeepInfra Rerank (Qwen3-Reranker) ===")
+            result = await deepinfra_rerank(
+                query=query,
+                documents=docs,
+                top_n=2,
+            )
+            print("Results:")
+            for item in result:
+                print(f"Index: {item['index']}, Score: {item['relevance_score']:.4f}")
+                print(f"Document: {docs[item['index']]}")
+        except Exception as e:
+            print(f"DeepInfra Error: {e}")
 
     asyncio.run(main())
