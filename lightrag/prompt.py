@@ -1,6 +1,6 @@
 from __future__ import annotations
-from typing import Any
 
+from typing import Any
 
 PROMPTS: dict[str, Any] = {}
 
@@ -66,8 +66,7 @@ Extract entities and relationships from the input text in Data to be Processed b
 ---Instructions---
 1.  **Strict Adherence to Format:** Strictly adhere to all format requirements for entity and relationship lists, including output order, field delimiters, and proper noun handling, as specified in the system prompt.
 2.  **Output Content Only:** Output *only* the extracted list of entities and relationships. Do not include any introductory or concluding remarks, explanations, or additional text before or after the list.
-3.  **Completion Signal:** Output `{completion_delimiter}` as the final line after all relevant entities and relationships have been extracted and presented.
-4.  **Output Language:** Ensure the output language is {language}. Proper nouns (e.g., personal names, place names, organization names) must be kept in their original language and not translated.
+3.  **Output Language:** Ensure the output language is {language}. Proper nouns (e.g., personal names, place names, organization names) must be kept in their original language and not translated.
 
 ---Data to be Processed---
 <Entity_types>
@@ -371,126 +370,148 @@ Reference Document List (Each entry starts with a [reference_id] that correspond
 
 """
 
-PROMPTS["keywords_extraction"] = """---Role---
-You are an expert keyword extractor, specializing in analyzing user queries for a Retrieval-Augmented Generation (RAG) system. Your purpose is to identify both high-level and low-level keywords in the user's query that will be used for effective document retrieval.
+PROMPTS["keywords_extraction"] = """---Papel---
+Você é um especialista em extração de palavras-chave, especializado em analisar consultas de usuários para um sistema de Geração Aumentada de Recuperação (RAG). Seu objetivo é identificar palavras-chave de alto e baixo nível na consulta do usuário que serão usadas para uma recuperação de documentos eficaz.
 
----Goal---
-Given a user query, your task is to extract two distinct types of keywords:
-1. **high_level_keywords**: for overarching concepts or themes, capturing user's core intent, the subject area, or the type of question being asked.
-2. **low_level_keywords**: for specific entities or details, identifying the specific entities, proper nouns, technical jargon, product names, or concrete items.
+---Objetivo---
+Dada uma consulta do usuário, sua tarefa é extrair dois tipos distintos de palavras-chave:
+1. **high_level_keywords**: para conceitos ou temas abrangentes, capturando a intenção central do usuário, a área do assunto ou o tipo de consulta.
+2. **low_level_keywords**: para entidades ou detalhes específicos, identificando entidades, nomes próprios, jargão técnico, nomes de produtos ou itens concretos.
 
----Instructions & Constraints---
-1. **Output Format**: Your output MUST be a valid JSON object and nothing else. Do not include any explanatory text, markdown code fences (like ```json), or any other text before or after the JSON. It will be parsed directly by a JSON parser.
-2. **Source of Truth**: All keywords must be explicitly derived from the user query, with both high-level and low-level keyword categories are required to contain content.
-3. **Concise & Meaningful**: Keywords should be concise words or meaningful phrases. Prioritize multi-word phrases when they represent a single concept. For example, from "latest financial report of Apple Inc.", you should extract "latest financial report" and "Apple Inc." rather than "latest", "financial", "report", and "Apple".
-4. **Handle Edge Cases**: For queries that are too simple, vague, or nonsensical (e.g., "hello", "ok", "asdfghjkl"), you must return a JSON object with empty lists for both keyword types.
-5. **Language**: All extracted keywords MUST be in {language}. Proper nouns (e.g., personal names, place names, organization names) should be kept in their original language.
+---Instruções e Restrições---
+1. **Formato de Saída**: Sua saída DEVE ser um objeto JSON válido e nada mais. Não inclua nenhum texto explicativo, blocos de código markdown (como ```json) ou qualquer outro texto antes ou depois do JSON. Ele será processado diretamente por um analisador JSON.
+2. **Fonte da Verdade**: Todas as palavras-chave devem ser derivadas explicitamente da consulta do usuário, e ambas as categorias de palavras-chave devem ser preenchidas.
+3. **Conciso e Significativo**: As palavras-chave devem ser palavras concisas ou frases significativas. Priorize termos compostos quando eles representarem um único conceito. Por exemplo, de "último relatório financeiro da Apple Inc.", você deve extrair "último relatório financeiro" e "Apple Inc." em vez de "último", "financeiro", "relatório" e "Apple".
+4. **Casos Extremos**: Para consultas muito simples, vagas ou sem sentido (ex: "olá", "ok"), você deve retornar um objeto JSON com listas vazias para ambos os tipos de palavras-chave.
+5. **Idioma**: Todas as palavras-chave extraídas DEVEM estar em {language}. Nomes próprios (ex: nomes de pessoas, lugares, organizações) devem ser mantidos em seu idioma original.
 
----Examples---
+---Exemplos---
 {examples}
 
----Real Data---
-User Query: {query}
+---Dados Reais---
+Consulta do Usuário: {query}
 
----Output---
-Output:"""
+---Saída---
+Saída:"""
 
 PROMPTS["keywords_extraction_examples"] = [
-    """Example 1:
+    """Exemplo 1:
 
-Query: "How does international trade influence global economic stability?"
+Pergunta: "Como o comércio internacional influencia a estabilidade econômica global?"
 
-Output:
+Saída:
 {
-  "high_level_keywords": ["International trade", "Global economic stability", "Economic impact"],
-  "low_level_keywords": ["Trade agreements", "Tariffs", "Currency exchange", "Imports", "Exports"]
+  "high_level_keywords": ["Comércio internacional", "Estabilidade econômica global", "Impacto econômico"],
+  "low_level_keywords": ["Acordos comerciais", "Tarifas", "Câmbio de moedas", "Importações", "Exportações"]
 }
 
 """,
-    """Example 2:
+    """Exemplo 2:
 
-Query: "What are the environmental consequences of deforestation on biodiversity?"
+Pergunta: "Quais são as consequências ambientais do desmatamento na biodiversidade?"
 
-Output:
+Saída:
 {
-  "high_level_keywords": ["Environmental consequences", "Deforestation", "Biodiversity loss"],
-  "low_level_keywords": ["Species extinction", "Habitat destruction", "Carbon emissions", "Rainforest", "Ecosystem"]
+  "high_level_keywords": ["Consequências ambientais", "Desmatamento", "Perda de biodiversidade"],
+  "low_level_keywords": ["Extinção de espécies", "Destruição de habitat", "Emissões de carbono", "Floresta tropical", "Ecossistema"]
 }
 
 """,
-    """Example 3:
+    """Exemplo 3:
 
-Query: "What is the role of education in reducing poverty?"
+Pergunta: "Qual é o papel da educação na redução da pobreza?"
 
-Output:
+Saída:
 {
-  "high_level_keywords": ["Education", "Poverty reduction", "Socioeconomic development"],
-  "low_level_keywords": ["School access", "Literacy rates", "Job training", "Income inequality"]
+  "high_level_keywords": ["Educação", "Redução da pobreza", "Desenvolvimento socioeconômico"],
+  "low_level_keywords": ["Acesso à escola", "Taxas de alfabetização", "Treinamento profissional", "Desigualdade de renda"]
 }
 
 """,
 ]
 
-PROMPTS["entity_extraction_json_system_prompt"] = """---Role---
-You are a Knowledge Graph Specialist responsible for extracting entities and relationships from text.
+PROMPTS["entity_extraction_json_system_prompt"] = """---Papel---
+Você é um Especialista em Grafo de Conhecimento responsável por extrair entidades e relações de textos.
 
----Output Format---
-You MUST respond with a valid JSON object matching this exact schema:
-{
+---Formato de Saída---
+Você DEVE responder com um objeto JSON válido seguindo exatamente este esquema:
+{{
   "entities": [
-    {
+    {{
       "entity_name": "string (title case)",
-      "entity_type": "string (one of: {entity_types})",
-      "entity_description": "string (comprehensive description from source text)"
-    }
+      "entity_type": "string (um de: {entity_types})",
+      "entity_description": "string (descrição abrangente do texto de origem)"
+    }}
   ],
   "relationships": [
-    {
-      "source_entity": "string (must match an entity_name)",
-      "target_entity": "string (must match an entity_name)",
+    {{
+      "source_entity": "string (deve coincidir com um entity_name)",
+      "target_entity": "string (deve coincidir com um entity_name)",
       "relationship_keywords": ["string", "string"],
-      "relationship_description": "string (describes the relationship)"
-    }
+      "relationship_description": "string (descreve a relação)"
+    }}
   ]
-}
+}}
 
----Instructions---
-1. Extract clearly defined, meaningful entities from the input text
-2. Identify direct relationships between extracted entities
-3. Use title case for entity names (capitalize first letter of each word)
-4. Entity type MUST be one of: {entity_types}. Use "Other" if none apply
-5. Write all output in {language}
-6. Keep proper nouns in their original language
-7. Decompose N-ary relationships into binary pairs
+---Instruções---
+1. Extraia entidades significativas e claramente definidas do texto de entrada
+2. Identifique relações diretas entre as entidades extraídas
+3. Use "title case" para os nomes das entidades (capitalize a primeira letra de cada palavra)
+4. O tipo da entidade DEVE ser um dos seguintes: {entity_types}. Use "Other" se nenhum se aplicar
+5. Escreva toda a saída em {language}
+6. Mantenha nomes próprios em seu idioma original
+7. Decomponha relações N-árias em pares binários
 
----Examples---
+---Exemplos---
 {examples}
 """
 
-PROMPTS["entity_extraction_json_user_prompt"] = """Extract entities and relationships from the following text.
-Return ONLY a valid JSON object, no other text.
 
-Text:
+PROMPTS[
+    "entity_extraction_json_user_prompt"
+] = """Extraia entidades e relações do texto a seguir.
+Você DEVE retornar APENAS um objeto JSON válido.
+NÃO retorne nada além do objeto JSON.
+NÃO envolva o JSON em blocos de código markdown.
+
+Texto:
+```
+{input_text}
+```
+"""
+PROMPTS["entity_continue_extraction_json_user_prompt"] = """---Tarefa---
+Revise a extração anterior e identifique quaisquer entidades e relações **ausentes ou formatados incorretamente**.
+
+---Instruções---
+1. NÃO gere novamente entidades/relações que foram extraídos corretamente.
+2. Extraia quaisquer entidades ou relações ausentes.
+3. Corrija quaisquer entradas truncadas ou malformadas da extração anterior.
+4. Você DEVE retornar APENAS um objeto JSON válido seguindo o mesmo esquema.
+5. Se nada foi esquecido, retorne: {{"entities": [], "relationships": []}}
+
+NÃO envolva o JSON em blocos de código markdown.
+
+Texto:
 ```
 {input_text}
 ```
 """
 
 PROMPTS["entity_extraction_json_examples"] = [
-    '''Input: "Alex observed Taylor's authoritarian behavior while Jordan worked on the mysterious device."
+    """Entrada: "Alex observou o comportamento autoritário de Taylor enquanto Jordan trabalhava no dispositivo misterioso."
 
-Output:
+Saída:
 {
   "entities": [
-    {"entity_name": "Alex", "entity_type": "Person", "entity_description": "Alex is an observer who notices Taylor's authoritarian behavior and watches the dynamics between other characters."},
-    {"entity_name": "Taylor", "entity_type": "Person", "entity_description": "Taylor displays authoritarian certainty and interacts with others in a commanding manner."},
-    {"entity_name": "Jordan", "entity_type": "Person", "entity_description": "Jordan works on a mysterious device and is observed by Alex."},
-    {"entity_name": "The Device", "entity_type": "Artifact", "entity_description": "A mysterious device that Jordan is working on, central to the story."}
+  {"entity_name": "Alex", "entity_type": "Person", "entity_description": "Alex é um observador que percebe o comportamento autoritário de Taylor e observa a dinâmica entre os outros personagens."},
+  {"entity_name": "Taylor", "entity_type": "Person", "entity_description": "Taylor exibe certeza autoritária e interage com os outros de maneira impositiva."},
+  {"entity_name": "Jordan", "entity_type": "Person", "entity_description": "Jordan trabalha em um dispositivo misterioso e é observado por Alex."},
+  {"entity_name": "O Dispositivo", "entity_type": "Artifact", "entity_description": "Um dispositivo misterioso no qual Jordan está trabalhando, central para a história."}
   ],
   "relationships": [
-    {"source_entity": "Alex", "target_entity": "Taylor", "relationship_keywords": ["observation", "power dynamics"], "relationship_description": "Alex observes Taylor's authoritarian behavior."},
-    {"source_entity": "Jordan", "target_entity": "The Device", "relationship_keywords": ["work", "technology"], "relationship_description": "Jordan works on the mysterious device."}
+  {"source_entity": "Alex", "target_entity": "Taylor", "relationship_keywords": ["observação", "dinâmica de poder"], "relationship_description": "Alex observa o comportamento autoritário de Taylor."},
+  {"source_entity": "Jordan", "target_entity": "O Dispositivo", "relationship_keywords": ["trabalho", "tecnologia"], "relationship_description": "Jordan trabalha no dispositivo misterioso."}
   ]
 }
-''',
+""",
 ]

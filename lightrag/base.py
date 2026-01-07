@@ -174,6 +174,12 @@ class QueryParam:
     acl_filter: list[str] | None = field(default=None)
     """List of authorized access control tags. If provided, results will be filtered to only include items matching these tags."""
 
+    cosine_better_than_threshold: float | None = field(default=None)
+    """Optional per-query cosine similarity threshold override.
+    If None, uses the default threshold configured on the vector storage (typically 0.2).
+    Set to 0.0 for retrieval-only queries to return all top_k results regardless of similarity.
+    """
+
 
 @dataclass
 class StorageNameSpace(ABC):
@@ -271,6 +277,7 @@ class BaseVectorStorage(StorageNameSpace, ABC):
         top_k: int,
         query_embedding: list[float] = None,
         acl_filter: list[str] | None = None,
+        cosine_threshold: float | None = None,
     ) -> list[dict[str, Any]]:
         """Query the vector storage and retrieve top_k results.
 
@@ -279,6 +286,9 @@ class BaseVectorStorage(StorageNameSpace, ABC):
             top_k: Number of top results to return
             query_embedding: Optional pre-computed embedding for the query.
                            If provided, skips embedding computation for better performance.
+            acl_filter: Optional ACL filter for access control.
+            cosine_threshold: Optional per-query cosine similarity threshold.
+                            If None, uses the storage's default threshold.
         """
 
     @abstractmethod
@@ -360,6 +370,27 @@ class BaseVectorStorage(StorageNameSpace, ABC):
         Returns:
             Dictionary mapping IDs to their vector embeddings
             Format: {id: [vector_values], ...}
+        """
+        pass
+
+    @abstractmethod
+    async def get_acl_tags_by_match_tag(self, match_tag: str) -> list[str]:
+        """
+        Get ACL tags from an arbitrary item matching the specific tag.
+        Used for recovering ACL state when doc_status is missing.
+        """
+
+    @abstractmethod
+    async def update_acl_tags(
+        self, match_tag: str, add_tags: list[str], remove_tags: list[str]
+    ) -> None:
+        """
+        Update ACL tags for items matching a specific tag (e.g., file:ID).
+
+        Args:
+            match_tag: The tag to filter items by (e.g., "file:uuid").
+            add_tags: List of tags to add.
+            remove_tags: List of tags to remove.
         """
         pass
 
@@ -595,7 +626,7 @@ class BaseGraphStorage(StorageNameSpace, ABC):
         return result
 
     @abstractmethod
-    async def upsert_node(self, node_id: str, node_data: dict[str, str]) -> None:
+    async def upsert_node(self, node_id: str, node_data: dict[str, Any]) -> None:
         """Insert a new node or update an existing node in the graph.
 
         Importance notes for in-memory storage:
@@ -610,7 +641,7 @@ class BaseGraphStorage(StorageNameSpace, ABC):
 
     @abstractmethod
     async def upsert_edge(
-        self, source_node_id: str, target_node_id: str, edge_data: dict[str, str]
+        self, source_node_id: str, target_node_id: str, edge_data: dict[str, Any]
     ) -> None:
         """Insert a new edge or update an existing edge in the graph.
 
@@ -732,6 +763,19 @@ class BaseGraphStorage(StorageNameSpace, ABC):
 
         Returns:
             List of matching labels sorted by relevance
+        """
+
+    @abstractmethod
+    async def update_acl_tags(
+        self, match_tag: str, add_tags: list[str], remove_tags: list[str]
+    ) -> None:
+        """
+        Update ACL tags for nodes and edges matching a specific tag (e.g., file:ID).
+
+        Args:
+            match_tag: The tag to filter items by (e.g., "file:uuid").
+            add_tags: List of tags to add.
+            remove_tags: List of tags to remove.
         """
 
 

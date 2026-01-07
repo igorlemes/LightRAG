@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import traceback
 import asyncio
 import configparser
 import inspect
 import os
 import time
+import traceback
 import warnings
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
@@ -15,105 +15,103 @@ from typing import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Dict,
     Iterator,
-    cast,
-    final,
+    List,
     Literal,
     Optional,
-    List,
-    Dict,
     Union,
-)
-from lightrag.prompt import PROMPTS
-from lightrag.exceptions import PipelineCancelledException
-from lightrag.constants import (
-    DEFAULT_MAX_GLEANING,
-    DEFAULT_FORCE_LLM_SUMMARY_ON_MERGE,
-    DEFAULT_TOP_K,
-    DEFAULT_CHUNK_TOP_K,
-    DEFAULT_MAX_ENTITY_TOKENS,
-    DEFAULT_MAX_RELATION_TOKENS,
-    DEFAULT_MAX_TOTAL_TOKENS,
-    DEFAULT_COSINE_THRESHOLD,
-    DEFAULT_RELATED_CHUNK_NUMBER,
-    DEFAULT_KG_CHUNK_PICK_METHOD,
-    DEFAULT_MIN_RERANK_SCORE,
-    DEFAULT_SUMMARY_MAX_TOKENS,
-    DEFAULT_SUMMARY_CONTEXT_SIZE,
-    DEFAULT_SUMMARY_LENGTH_RECOMMENDED,
-    DEFAULT_MAX_ASYNC,
-    DEFAULT_MAX_PARALLEL_INSERT,
-    DEFAULT_MAX_GRAPH_NODES,
-    DEFAULT_MAX_SOURCE_IDS_PER_ENTITY,
-    DEFAULT_MAX_SOURCE_IDS_PER_RELATION,
-    DEFAULT_ENTITY_TYPES,
-    DEFAULT_SUMMARY_LANGUAGE,
-    DEFAULT_LLM_TIMEOUT,
-    DEFAULT_EMBEDDING_TIMEOUT,
-    DEFAULT_SOURCE_IDS_LIMIT_METHOD,
-    DEFAULT_MAX_FILE_PATHS,
-    DEFAULT_FILE_PATH_MORE_PLACEHOLDER,
-)
-from lightrag.utils import get_env_value
-
-from lightrag.kg import (
-    STORAGES,
-    verify_storage_implementation,
+    cast,
+    final,
 )
 
-
-from lightrag.kg.shared_storage import (
-    get_namespace_data,
-    get_data_init_lock,
-    get_default_workspace,
-    set_default_workspace,
-    get_namespace_lock,
-)
+from dotenv import load_dotenv
 
 from lightrag.base import (
     BaseGraphStorage,
     BaseKVStorage,
     BaseVectorStorage,
+    DeletionResult,
     DocProcessingStatus,
     DocStatus,
     DocStatusStorage,
+    OllamaServerInfos,
     QueryParam,
+    QueryResult,
     StorageNameSpace,
     StoragesStatus,
-    DeletionResult,
-    OllamaServerInfos,
-    QueryResult,
+)
+from lightrag.constants import (
+    DEFAULT_CHUNK_TOP_K,
+    DEFAULT_COSINE_THRESHOLD,
+    DEFAULT_EMBEDDING_TIMEOUT,
+    DEFAULT_ENTITY_TYPES,
+    DEFAULT_FILE_PATH_MORE_PLACEHOLDER,
+    DEFAULT_FORCE_LLM_SUMMARY_ON_MERGE,
+    DEFAULT_KG_CHUNK_PICK_METHOD,
+    DEFAULT_LLM_TIMEOUT,
+    DEFAULT_MAX_ASYNC,
+    DEFAULT_MAX_ENTITY_TOKENS,
+    DEFAULT_MAX_FILE_PATHS,
+    DEFAULT_MAX_GLEANING,
+    DEFAULT_MAX_GRAPH_NODES,
+    DEFAULT_MAX_PARALLEL_INSERT,
+    DEFAULT_MAX_RELATION_TOKENS,
+    DEFAULT_MAX_SOURCE_IDS_PER_ENTITY,
+    DEFAULT_MAX_SOURCE_IDS_PER_RELATION,
+    DEFAULT_MAX_TOTAL_TOKENS,
+    DEFAULT_MIN_RERANK_SCORE,
+    DEFAULT_RELATED_CHUNK_NUMBER,
+    DEFAULT_SOURCE_IDS_LIMIT_METHOD,
+    DEFAULT_SUMMARY_CONTEXT_SIZE,
+    DEFAULT_SUMMARY_LANGUAGE,
+    DEFAULT_SUMMARY_LENGTH_RECOMMENDED,
+    DEFAULT_SUMMARY_MAX_TOKENS,
+    DEFAULT_TOP_K,
+    GRAPH_FIELD_SEP,
+)
+from lightrag.exceptions import PipelineCancelledException
+from lightrag.kg import (
+    STORAGES,
+    verify_storage_implementation,
+)
+from lightrag.kg.shared_storage import (
+    get_data_init_lock,
+    get_default_workspace,
+    get_namespace_data,
+    get_namespace_lock,
+    set_default_workspace,
 )
 from lightrag.namespace import NameSpace
 from lightrag.operate import (
     chunking_by_token_size,
     extract_entities,
-    merge_nodes_and_edges,
     kg_query,
+    merge_nodes_and_edges,
     naive_query,
     rebuild_knowledge_from_chunks,
 )
-from lightrag.constants import GRAPH_FIELD_SEP
+from lightrag.prompt import PROMPTS
+from lightrag.types import KnowledgeGraph
 from lightrag.utils import (
-    Tokenizer,
-    TiktokenTokenizer,
     EmbeddingFunc,
+    TiktokenTokenizer,
+    Tokenizer,
     always_get_an_event_loop,
-    compute_mdhash_id,
-    lazy_external_import,
-    priority_limit_async_func_call,
-    get_content_summary,
-    sanitize_text_for_encoding,
     check_storage_env_vars,
-    generate_track_id,
+    compute_mdhash_id,
     convert_to_user_format,
+    generate_track_id,
+    get_content_summary,
+    get_env_value,
+    lazy_external_import,
     logger,
-    subtract_source_ids,
     make_relation_chunk_key,
     normalize_source_ids_limit_method,
+    priority_limit_async_func_call,
+    sanitize_text_for_encoding,
+    subtract_source_ids,
 )
-from lightrag.types import KnowledgeGraph
-from dotenv import load_dotenv
 
 # use the .env that is inside the current folder
 # allows to use different .env file for each lightrag instance
@@ -525,7 +523,7 @@ class LightRAG:
         # Step 1: Capture embedding_func and max_token_size before applying rate_limit decorator
         original_embedding_func = self.embedding_func
         original_llm_model_func = self.llm_model_func
-        
+
         embedding_max_token_size = None
         if self.embedding_func and hasattr(self.embedding_func, "max_token_size"):
             embedding_max_token_size = self.embedding_func.max_token_size
@@ -538,17 +536,17 @@ class LightRAG:
         # Temporarily unset unpickleable objects to avoid asdict deepcopy errors
         self.embedding_func = None
         self.llm_model_func = None
-        
+
         global_config = asdict(self)
-        
+
         # Restore original objects
         self.embedding_func = original_embedding_func
         self.llm_model_func = original_llm_model_func
-        
+
         # Update global_config with original objects
         global_config["embedding_func"] = original_embedding_func
         global_config["llm_model_func"] = original_llm_model_func
-        
+
         # Merge addon_params into global_config
         if self.addon_params:
             global_config.update(self.addon_params)
@@ -597,6 +595,15 @@ class LightRAG:
             workspace=self.workspace,
             global_config=global_config,
             embedding_func=self.embedding_func,
+        )
+
+        # Initialize parsing log storage for permanent error logging
+        self.parsing_log_storage: BaseKVStorage = (
+            self.key_string_value_json_storage_cls(  # type: ignore
+                namespace="parsing_logs",  # Custom namespace for parsing error logs
+                workspace=self.workspace,
+                embedding_func=self.embedding_func,
+            )
         )
 
         self.text_chunks: BaseKVStorage = self.key_string_value_json_storage_cls(  # type: ignore
@@ -1322,7 +1329,7 @@ class LightRAG:
         # Generate track_id if not provided
         if track_id is None or track_id.strip() == "":
             track_id = generate_track_id("enqueue")
-        
+
         # Normalize input to list
         if isinstance(input, str):
             input = [input]
@@ -1344,45 +1351,41 @@ class LightRAG:
             file_paths = ["unknown_source"] * len(input)
 
         # Normalize access_control_tags
+        # Supports three formats:
+        # 1. Single string: "tag" -> applied to all docs
+        # 2. List of strings: ["tag1", "tag2"] -> applied to ALL docs (shared ACL)
+        # 3. List of lists: [["tag1"], ["tag2", "tag3"]] -> per-doc ACLs (must match doc count)
         if access_control_tags is not None:
             if isinstance(access_control_tags, str):
-                # Single string provided for (presumably) single input
-                if len(input) == 1:
-                    access_control_tags = [[access_control_tags]]
-                else:
-                    raise ValueError("Single access tag string provided for multiple documents")
-            
+                # Single string -> apply to all documents
+                access_control_tags = [[access_control_tags]] * len(input)
+
             elif isinstance(access_control_tags, list):
-                # Check if it's a list of strings (tags for single doc) or list of lists (tags per doc)
-                if len(input) == 1:
-                    # If input is single doc, treat list[str] as tags for that doc
-                    if all(isinstance(x, str) for x in access_control_tags):
-                         access_control_tags = [access_control_tags]
-                    elif len(access_control_tags) == 1 and isinstance(access_control_tags[0], list):
-                         pass # Already list of list
-                    else:
-                         # It matches input length?
-                         if len(access_control_tags) != 1:
-                             # Ambiguous case: Input len=1, Tags len=N. Is it N tags for 1 doc? Yes.
-                             access_control_tags = [access_control_tags]
-                else:
-                    # Multiple docs. access_control_tags must be list of length len(input)
+                if len(access_control_tags) == 0:
+                    # Empty list -> no tags for any doc
+                    access_control_tags = [[] for _ in range(len(input))]
+                elif all(isinstance(x, str) for x in access_control_tags):
+                    # List of strings -> same tags for ALL documents (shared ACL)
+                    # e.g., ["file:123", "user:456"] applies to every doc
+                    shared_tags = access_control_tags
+                    access_control_tags = [shared_tags for _ in range(len(input))]
+                elif all(isinstance(x, list) or x is None for x in access_control_tags):
+                    # List of lists -> per-document tags, must match document count
                     if len(access_control_tags) != len(input):
                         raise ValueError(
-                            "Number of access control tag entries must match the number of documents"
+                            f"Per-document access control tags count "
+                            f"({len(access_control_tags)}) must match document count "
+                            f"({len(input)})"
                         )
-                    # Normalize elements
-                    normalized_tags = []
-                    for item in access_control_tags:
-                        if isinstance(item, str):
-                            normalized_tags.append([item])
-                        elif isinstance(item, list):
-                            normalized_tags.append(item)
-                        elif item is None:
-                            normalized_tags.append([])
-                        else:
-                            raise ValueError("Invalid access control tag format")
-                    access_control_tags = normalized_tags
+                    # Normalize None to empty list
+                    access_control_tags = [
+                        tags if tags is not None else [] for tags in access_control_tags
+                    ]
+                else:
+                    raise ValueError(
+                        "access_control_tags must be a string, list of strings, "
+                        "or list of lists"
+                    )
         else:
             access_control_tags = [[] for _ in range(len(input))]
 
@@ -2275,15 +2278,17 @@ class LightRAG:
                 pipeline_status_lock=pipeline_status_lock,
                 llm_response_cache=self.llm_response_cache,
                 text_chunks_storage=self.text_chunks,
+                parsing_log_storage=self.parsing_log_storage,
             )
             return chunk_results
         except Exception as e:
             error_msg = f"Failed to extract entities and relationships: {str(e)}"
             logger.error(error_msg)
-            async with pipeline_status_lock:
-                pipeline_status["latest_message"] = error_msg
-                pipeline_status["history_messages"].append(error_msg)
-            raise e
+            if pipeline_status_lock is not None:
+                async with pipeline_status_lock:
+                    pipeline_status["latest_message"] = error_msg
+                    pipeline_status["history_messages"].append(error_msg)
+            return []  # Return empty list on failure instead of raising
 
     async def _insert_done(
         self, pipeline_status=None, pipeline_status_lock=None
@@ -2706,6 +2711,7 @@ class LightRAG:
             user_prompt=param.user_prompt,
             enable_rerank=param.enable_rerank,
             acl_filter=param.acl_filter,
+            cosine_better_than_threshold=param.cosine_better_than_threshold,  # Pass threshold
         )
 
         query_result = None
@@ -3048,6 +3054,120 @@ class LightRAG:
 
         # Return the dictionary containing statuses only for the found document IDs
         return found_statuses
+
+    async def aupdate_document_acl(self, doc_id: str, new_acl: list[str]) -> None:
+        """
+        Update ACL tags for a specific document across all storage backends.
+
+        Args:
+            doc_id: The ID of the document to update.
+            new_acl: The new ACL tags.
+        """
+        # 1. Fetch current status to get old ACL
+        doc_data = await self.doc_status.get_by_id(doc_id)
+
+        if not doc_data:
+            logger.info(
+                f"Document {doc_id} status not found. Attempting to recover ACL state from storage."
+            )
+            # Fallback: Try to deduce match_tag from new_acl and fetch old_acl from storage
+            match_tag = next((tag for tag in new_acl if tag.startswith("file:")), None)
+
+            if match_tag and self.chunks_vdb:
+                try:
+                    old_acl = await self.chunks_vdb.get_acl_tags_by_match_tag(match_tag)
+                    if old_acl:
+                        logger.info(
+                            f"Recovered ACL tags for {doc_id} using match_tag {match_tag}: {old_acl}"
+                        )
+                        doc_data = {
+                            "access_control_tags": old_acl
+                        }  # Mock doc_data for diff logic
+                    else:
+                        logger.warning(
+                            f"Could not recover ACL tags for {match_tag} from storage."
+                        )
+                except Exception as e:
+                    logger.error(f"Error recovering ACL tags: {e}")
+
+        if not doc_data:
+            # Even if we couldn't recover, we should proceed with the update if we have a match_tag
+            # This handles the case where partial ingestion happened but no tags were set?
+            # Or just force set the new tags.
+            match_tag = next((tag for tag in new_acl if tag.startswith("file:")), None)
+            if match_tag:
+                logger.info(
+                    f"Proceeding with forced ACL update for {match_tag} (assuming no old tags)"
+                )
+                old_acl = []
+                doc_data = {}  # Initialize empty so we can update it later
+            else:
+                logger.warning(
+                    f"Document {doc_id} not found and no file tag in new ACL. Aborting update."
+                )
+                return
+
+        old_acl = doc_data.get("access_control_tags", [])
+        if old_acl is None:
+            old_acl = []
+
+        # 2. Determine changes
+        add_tags = list(set(new_acl) - set(old_acl))
+        remove_tags = list(set(old_acl) - set(new_acl))
+
+        if not add_tags and not remove_tags:
+            return
+
+        # 3. Identify match tag (file:...)
+        match_tag = next((tag for tag in old_acl if tag.startswith("file:")), None)
+        if not match_tag:
+            match_tag = next((tag for tag in new_acl if tag.startswith("file:")), None)
+
+        if not match_tag:
+            logger.error(f"Cannot update ACL for {doc_id}: no 'file:' tag found")
+            return
+
+        logger.info(
+            f"Updating ACL for {doc_id} (match={match_tag}): adding {add_tags}, removing {remove_tags}"
+        )
+
+        tasks = []
+
+        # 4. Update Vector DBs
+        if self.chunks_vdb:
+            tasks.append(
+                self.chunks_vdb.update_acl_tags(match_tag, add_tags, remove_tags)
+            )
+
+        if self.entities_vdb:
+            tasks.append(
+                self.entities_vdb.update_acl_tags(match_tag, add_tags, remove_tags)
+            )
+
+        if self.relationships_vdb:
+            tasks.append(
+                self.relationships_vdb.update_acl_tags(match_tag, add_tags, remove_tags)
+            )
+
+        # 5. Update Knowledge Graph
+        if self.chunk_entity_relation_graph:
+            tasks.append(
+                self.chunk_entity_relation_graph.update_acl_tags(
+                    match_tag, add_tags, remove_tags
+                )
+            )
+
+        # 6. Update Doc Status (Create or Update)
+        if doc_data is not None:
+            doc_data["access_control_tags"] = new_acl
+            # Ensure we preserve other fields if they existed, or create minimal if new
+            if "status" not in doc_data:
+                doc_data["status"] = (
+                    DocStatus.PROCESSED
+                )  # Assume processed if we are updating ACLs
+            tasks.append(self.doc_status.upsert({doc_id: doc_data}))
+
+        await asyncio.gather(*tasks)
 
     async def adelete_by_doc_id(
         self, doc_id: str, delete_llm_cache: bool = False

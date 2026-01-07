@@ -234,6 +234,15 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                 is_tenant=True,
             ),
         )
+        
+        # Create index for access_control_tags for efficient filtering
+        client.create_payload_index(
+            collection_name=collection_name,
+            field_name="access_control_tags",
+            field_schema=models.KeywordIndexParams(
+                type=models.KeywordIndexType.KEYWORD,
+            ),
+        )
 
         # Case 2: Legacy collection exist
         if legacy_collection:
@@ -573,6 +582,7 @@ class QdrantVectorDBStorage(BaseVectorStorage):
         top_k: int,
         query_embedding: list[float] = None,
         acl_filter: list[str] | None = None,
+        cosine_threshold: float | None = None,
     ) -> list[dict[str, Any]]:
         if query_embedding is not None:
             embedding = query_embedding
@@ -581,6 +591,9 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                 [query], _priority=5
             )  # higher priority for query
             embedding = embedding_result[0]
+
+        # Use per-query threshold if provided, otherwise use storage default
+        effective_threshold = cosine_threshold if cosine_threshold is not None else self.cosine_better_than_threshold
 
         # Build filter conditions
         must_conditions = [workspace_filter_condition(self.effective_workspace)]
@@ -604,7 +617,7 @@ class QdrantVectorDBStorage(BaseVectorStorage):
             query=embedding,
             limit=top_k,
             with_payload=True,
-            score_threshold=self.cosine_better_than_threshold,
+            score_threshold=effective_threshold,
             query_filter=models.Filter(must=must_conditions),
         ).points
 
@@ -799,11 +812,88 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                 payload[CREATED_AT_FIELD] = None
 
             return payload
+
         except Exception as e:
-            logger.error(
-                f"[{self.workspace}] Error retrieving vector data for ID {id}: {e}"
-            )
+            logger.error(f"[{self.workspace}] Error getting vector by id {id}: {e}")
             return None
+
+    async def update_acl_tags(
+        self, match_tag: str, add_tags: list[str], remove_tags: list[str]
+    ) -> None:
+        """
+        Update ACL tags for vectors matching a specific tag.
+        """
+        # 1. Filter by match_tag
+        scroll_filter = models.Filter(
+            must=[
+                workspace_filter_condition(self.effective_workspace),
+                models.FieldCondition(
+                    key="access_control_tags", match=models.MatchValue(value=match_tag)
+                ),
+            ]
+        )
+
+        offset = None
+        batch_size = 200  # Smaller batch size for updates
+
+        while True:
+            # 2. Retrieve points
+            result = self._client.scroll(
+                collection_name=self.final_namespace,
+                scroll_filter=scroll_filter,
+                limit=batch_size,
+                offset=offset,
+                with_payload=True,
+                with_vectors=False,
+            )
+            points, next_offset = result
+
+            if not points:
+                break
+
+            # 3. Modify payload
+            for point in points:
+                current_tags = set(point.payload.get("access_control_tags", []))
+                current_tags.difference_update(remove_tags)
+                current_tags.update(add_tags)
+                
+                # Only update if changed
+                if set(point.payload.get("access_control_tags", [])) != current_tags:
+                    self._client.set_payload(
+                        collection_name=self.final_namespace,
+                        payload={"access_control_tags": list(current_tags)},
+                        points=[point.id],
+                        wait=False,
+                    )
+
+            if next_offset is None:
+                break
+            offset = next_offset
+
+
+
+    async def get_acl_tags_by_match_tag(self, match_tag: str) -> list[str]:
+        """
+        Get ACL tags from the first vector matching the tag.
+        """
+        result = self._client.scroll(
+            collection_name=self.final_namespace,
+            scroll_filter=models.Filter(
+                must=[
+                    workspace_filter_condition(self.effective_workspace),
+                    models.FieldCondition(
+                        key="access_control_tags", match=models.MatchValue(value=match_tag)
+                    ),
+                ]
+            ),
+            limit=1,
+            with_payload=True,
+            with_vectors=False,
+        )
+        points, _ = result
+        if points:
+            return points[0].payload.get("access_control_tags", [])
+        return []
 
     async def get_by_ids(self, ids: list[str]) -> list[dict[str, Any]]:
         """Get multiple vector data by their IDs

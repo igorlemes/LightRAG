@@ -1,35 +1,35 @@
+import configparser
+import logging
 import os
 import re
 from dataclasses import dataclass
-from typing import final
-import configparser
+from typing import Any, final
 
-
+import pipmaster as pm
 from tenacity import (
     retry,
+    retry_if_exception_type,
     stop_after_attempt,
     wait_exponential,
-    retry_if_exception_type,
 )
 
-import logging
-from ..utils import logger
 from ..base import BaseGraphStorage
-from ..types import KnowledgeGraph, KnowledgeGraphNode, KnowledgeGraphEdge
 from ..kg.shared_storage import get_data_init_lock
-import pipmaster as pm
+from ..types import KnowledgeGraph, KnowledgeGraphEdge, KnowledgeGraphNode
+from ..utils import logger
 
 if not pm.is_installed("neo4j"):
     pm.install("neo4j")
 
+from dotenv import load_dotenv
 from neo4j import (  # type: ignore
-    AsyncGraphDatabase,
-    exceptions as neo4jExceptions,
     AsyncDriver,
+    AsyncGraphDatabase,
     AsyncManagedTransaction,
 )
-
-from dotenv import load_dotenv
+from neo4j import (
+    exceptions as neo4jExceptions,
+)
 
 # use the .env that is inside the current folder
 # allows to use different .env file for each lightrag instance
@@ -273,6 +273,20 @@ class Neo4JStorage(BaseGraphStorage):
                     except Exception as e:
                         logger.warning(
                             f"[{self.workspace}] Failed to create B-Tree index: {str(e)}"
+                        )
+
+                    # Create index for access_control_tags
+                    try:
+                        async with self._driver.session(database=database) as session:
+                            await session.run(
+                                f"CREATE INDEX IF NOT EXISTS FOR (n:`{workspace_label}`) ON (n.access_control_tags)"
+                            )
+                            logger.info(
+                                f"[{self.workspace}] Ensured index on access_control_tags for {workspace_label} in {database}"
+                            )
+                    except Exception as e:
+                        logger.warning(
+                            f"[{self.workspace}] Failed to create access_control_tags index: {str(e)}"
                         )
 
                     # Create full-text index for entity_id for faster text searches
@@ -592,9 +606,7 @@ class Neo4JStorage(BaseGraphStorage):
             WHERE {acl_where_clause}
             RETURN n.entity_id AS entity_id, n
             """
-            result = await session.run(
-                query, node_ids=node_ids, **acl_query_param
-            )
+            result = await session.run(query, node_ids=node_ids, **acl_query_param)
             nodes = {}
             async for record in result:
                 entity_id = record["entity_id"]
@@ -700,9 +712,7 @@ class Neo4JStorage(BaseGraphStorage):
                 WHERE {acl_where_clause_r}
                 RETURN n.entity_id AS entity_id, count(r) AS degree;
             """
-            result = await session.run(
-                query, node_ids=node_ids, **acl_query_param
-            )
+            result = await session.run(query, node_ids=node_ids, **acl_query_param)
             degrees = {}
             async for record in result:
                 entity_id = record["entity_id"]
@@ -742,7 +752,9 @@ class Neo4JStorage(BaseGraphStorage):
 
     @READ_RETRY
     async def edge_degrees_batch(
-        self, edge_pairs: list[tuple[str, str]]
+        self,
+        edge_pairs: list[tuple[str, str]],
+        acl_filter: list[str] | None = None,
     ) -> dict[tuple[str, str], int]:
         """
         Calculate the combined degree for each edge (sum of the source and target node degrees)
@@ -750,6 +762,7 @@ class Neo4JStorage(BaseGraphStorage):
 
         Args:
             edge_pairs: List of (src, tgt) tuples.
+            acl_filter: Optional list of ACL tags to filter by (not used for degree calculation).
 
         Returns:
             A dictionary mapping each (src, tgt) tuple to the sum of their degrees.
@@ -1023,9 +1036,7 @@ class Neo4JStorage(BaseGraphStorage):
                        connected.entity_id AS connected_entity_id,
                        startNode(r).entity_id AS start_entity_id
             """
-            result = await session.run(
-                query, node_ids=node_ids, **acl_query_param
-            )
+            result = await session.run(query, node_ids=node_ids, **acl_query_param)
 
             # Initialize the dictionary with empty lists for each node ID
             edges_dict = {node_id: [] for node_id in node_ids}
@@ -1069,7 +1080,7 @@ class Neo4JStorage(BaseGraphStorage):
             )
         ),
     )
-    async def upsert_node(self, node_id: str, node_data: dict[str, str]) -> None:
+    async def upsert_node(self, node_id: str, node_data: dict[str, Any]) -> None:
         """
         Upsert a node in the Neo4j database.
 
@@ -1118,7 +1129,7 @@ class Neo4JStorage(BaseGraphStorage):
         ),
     )
     async def upsert_edge(
-        self, source_node_id: str, target_node_id: str, edge_data: dict[str, str]
+        self, source_node_id: str, target_node_id: str, edge_data: dict[str, Any]
     ) -> None:
         """
         Upsert an edge and its properties between two nodes identified by their labels.
@@ -1404,7 +1415,11 @@ class Neo4JStorage(BaseGraphStorage):
         return result
 
     async def _robust_fallback(
-        self, node_label: str, max_depth: int, max_nodes: int, acl_filter: list[str] | None = None
+        self,
+        node_label: str,
+        max_depth: int,
+        max_nodes: int,
+        acl_filter: list[str] | None = None,
     ) -> KnowledgeGraph:
         """
         Fallback implementation when APOC plugin is not available or incompatible.
@@ -1971,3 +1986,78 @@ class Neo4JStorage(BaseGraphStorage):
                 f"[{self.workspace}] Error dropping Neo4j workspace '{workspace_label}' in database {self._DATABASE}: {e}"
             )
             return {"status": "error", "message": str(e)}
+
+    async def update_acl_tags(
+        self, match_tag: str, add_tags: list[str], remove_tags: list[str]
+    ) -> None:
+        """
+        Update ACL tags for nodes AND relationships matching a specific tag.
+        """
+        workspace_label = self._get_workspace_label()
+
+        async with self._driver.session(database=self._DATABASE) as session:
+            # Update Nodes
+            node_query = f"""
+             MATCH (n:`{workspace_label}`)
+             WHERE $match_tag IN n.access_control_tags
+             
+             WITH n, [t IN n.access_control_tags WHERE NOT t IN $remove_tags] as kept_tags
+             WITH n, kept_tags + [t IN $add_tags WHERE NOT t IN kept_tags] as new_tags
+             
+             SET n.access_control_tags = new_tags
+             """
+
+            # Update Relationships
+            # Note: Relationships don't have the workspace label directly, but they connect nodes that do.
+            # We assume relationships between workspace nodes belong to the workspace.
+            rel_query = f"""
+             MATCH (a:`{workspace_label}`)-[r]-(b:`{workspace_label}`)
+             WHERE $match_tag IN r.access_control_tags
+             
+             WITH r, [t IN r.access_control_tags WHERE NOT t IN $remove_tags] as kept_tags
+             WITH r, kept_tags + [t IN $add_tags WHERE NOT t IN kept_tags] as new_tags
+             
+             SET r.access_control_tags = new_tags
+             """
+
+            try:
+                # Execute node update
+                await session.run(
+                    node_query,
+                    match_tag=match_tag,
+                    add_tags=add_tags,
+                    remove_tags=remove_tags,
+                )
+
+                # Execute relationship update
+                await session.run(
+                    rel_query,
+                    match_tag=match_tag,
+                    add_tags=add_tags,
+                    remove_tags=remove_tags,
+                )
+
+            except Exception as e:
+                logger.error(
+                    f"[{self.workspace}] Failed to update ACL tags in Neo4j: {e}"
+                )
+                raise
+
+    async def get_acl_tags_by_match_tag(self, match_tag: str) -> list[str]:
+        """
+        Get ACL tags from the first node matching the tag.
+        """
+        workspace_label = self._get_workspace_label()
+
+        async with self._driver.session(database=self._DATABASE) as session:
+            query = f"""
+             MATCH (n:`{workspace_label}`)
+             WHERE $match_tag IN n.access_control_tags
+             RETURN n.access_control_tags as tags
+             LIMIT 1
+             """
+            result = await session.run(query, match_tag=match_tag)
+            record = await result.single()
+            if record:
+                return record["tags"]
+            return []

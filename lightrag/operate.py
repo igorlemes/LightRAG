@@ -1,79 +1,81 @@
 from __future__ import annotations
-from functools import partial
-from pathlib import Path
 
 import asyncio
 import json
-import json_repair
-from typing import Any, AsyncIterator, overload, Literal
+import re
+import time
 from collections import Counter, defaultdict
+from functools import partial
+from pathlib import Path
+from typing import Any, AsyncIterator, Literal, overload
 
-from lightrag.exceptions import (
-    PipelineCancelledException,
-    ChunkTokenLimitExceededError,
-)
-from lightrag.utils import (
-    logger,
-    compute_mdhash_id,
-    Tokenizer,
-    is_float_regex,
-    sanitize_and_normalize_extracted_text,
-    pack_user_ass_to_openai_messages,
-    split_string_by_multi_markers,
-    truncate_list_by_token_size,
-    compute_args_hash,
-    handle_cache,
-    save_to_cache,
-    CacheData,
-    use_llm_func_with_cache,
-    update_chunk_cache_list,
-    remove_think_tags,
-    pick_by_weighted_polling,
-    pick_by_vector_similarity,
-    process_chunks_unified,
-    safe_vdb_operation_with_exception,
-    create_prefixed_exception,
-    fix_tuple_delimiter_corruption,
-    convert_to_user_format,
-    generate_reference_list_from_chunks,
-    apply_source_ids_limit,
-    merge_source_ids,
-    make_relation_chunk_key,
-)
+import json_repair
+from dotenv import load_dotenv
+
 from lightrag.base import (
     BaseGraphStorage,
     BaseKVStorage,
     BaseVectorStorage,
-    TextChunkSchema,
+    QueryContextResult,
     QueryParam,
     QueryResult,
-    QueryContextResult,
+    TextChunkSchema,
 )
-from lightrag.prompt import PROMPTS
 from lightrag.constants import (
-    GRAPH_FIELD_SEP,
+    DEFAULT_ENTITY_NAME_MAX_LENGTH,
+    DEFAULT_ENTITY_TYPES,
+    DEFAULT_FILE_PATH_MORE_PLACEHOLDER,
+    DEFAULT_KG_CHUNK_PICK_METHOD,
     DEFAULT_MAX_ENTITY_TOKENS,
+    DEFAULT_MAX_FILE_PATHS,
     DEFAULT_MAX_RELATION_TOKENS,
     DEFAULT_MAX_TOTAL_TOKENS,
     DEFAULT_RELATED_CHUNK_NUMBER,
-    DEFAULT_KG_CHUNK_PICK_METHOD,
-    DEFAULT_ENTITY_TYPES,
     DEFAULT_SUMMARY_LANGUAGE,
-    SOURCE_IDS_LIMIT_METHOD_KEEP,
+    GRAPH_FIELD_SEP,
     SOURCE_IDS_LIMIT_METHOD_FIFO,
-    DEFAULT_FILE_PATH_MORE_PLACEHOLDER,
-    DEFAULT_MAX_FILE_PATHS,
-    DEFAULT_ENTITY_NAME_MAX_LENGTH,
+    SOURCE_IDS_LIMIT_METHOD_KEEP,
 )
-from lightrag.types import EntityExtractionResult, KeywordExtractionResult
+from lightrag.exceptions import (
+    ChunkTokenLimitExceededError,
+    PipelineCancelledException,
+)
 from lightrag.kg.shared_storage import get_storage_keyed_lock
-import time
-from dotenv import load_dotenv
+from lightrag.prompt import PROMPTS
+from lightrag.types import EntityExtractionResult, KeywordExtractionResult
+from lightrag.utils import (
+    CacheData,
+    Tokenizer,
+    apply_source_ids_limit,
+    compute_args_hash,
+    compute_mdhash_id,
+    convert_to_user_format,
+    create_prefixed_exception,
+    fix_tuple_delimiter_corruption,
+    generate_reference_list_from_chunks,
+    handle_cache,
+    logger,
+    make_relation_chunk_key,
+    merge_source_ids,
+    pack_user_ass_to_openai_messages,
+    pick_by_vector_similarity,
+    pick_by_weighted_polling,
+    process_chunks_unified,
+    remove_think_tags,
+    safe_vdb_operation_with_exception,
+    sanitize_and_normalize_extracted_text,
+    save_to_cache,
+    split_string_by_multi_markers,
+    truncate_list_by_token_size,
+    update_chunk_cache_list,
+    use_llm_func_with_cache,
+)
 
 # use the .env that is inside the current folder
 # allows to use different .env file for each lightrag instance
 # the OS environment variables take precedence over the .env file
 load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env", override=False)
+logger.info("DEBUG: LightRAG operate.py loaded successfully again")
 
 
 def _truncate_entity_identifier(
@@ -513,7 +515,6 @@ async def _handle_single_relationship_extraction(
         return None
 
 
-
 async def rebuild_knowledge_from_chunks(
     entities_to_rebuild: dict[str, list[str]],
     relationships_to_rebuild: dict[tuple[str, str], list[str]],
@@ -891,35 +892,171 @@ async def _get_cached_extraction_results(
     return sorted_cached_results  # each item: list(extraction_result, create_time)
 
 
+# ==================== Robust JSON Parsing with Logging ====================
+
+
+async def _log_parsing_error(
+    parsing_log_storage: BaseKVStorage | None,
+    chunk_key: str,
+    raw_response: str,
+    error_message: str,
+    error_type: str = "json_parse_error",
+) -> None:
+    """
+    Log parsing errors to Redis for permanent auditing.
+
+    Args:
+        parsing_log_storage: Redis storage for parsing logs
+        chunk_key: The chunk ID that failed parsing
+        raw_response: The raw LLM response that couldn't be parsed
+        error_message: The error message/traceback
+        error_type: Type of error (json_parse_error, validation_error, etc.)
+    """
+    if parsing_log_storage is None:
+        return
+
+    log_entry = {
+        "chunk_key": chunk_key,
+        "error_type": error_type,
+        "error_message": error_message,
+        "raw_response": raw_response[:5000],  # Truncate to 5KB to avoid huge logs
+        "raw_response_length": len(raw_response),
+        "timestamp": int(time.time()),
+    }
+
+    # Store with key pattern: parsing_error:{chunk_key}:{timestamp}
+    log_key = f"parsing_error:{chunk_key}:{log_entry['timestamp']}"
+
+    try:
+        await parsing_log_storage.upsert({log_key: json.dumps(log_entry)})
+        logger.warning(
+            f"Logged parsing error for {chunk_key} (type: {error_type}): {error_message[:200]}"
+        )
+    except Exception as e:
+        logger.error(f"Failed to log parsing error to storage: {e}")
+
+
+def _robust_parse_json_from_llm(
+    response_text: str,
+    chunk_key: str = "unknown",
+) -> dict | None:
+    """
+    Robustly parse JSON from LLM response with multiple fallback strategies.
+
+    This function handles common LLM output issues:
+    - Markdown code fences (```json ... ```)
+    - Extra text before/after JSON
+    - Malformed JSON (uses json_repair)
+    - Returns literal strings like "entities"
+
+    Args:
+        response_text: Raw LLM response text
+        chunk_key: Chunk identifier for logging
+
+    Returns:
+        Parsed dict or None if parsing failed
+
+    Raises:
+        ValueError with detailed message if parsing fails
+    """
+    logger.debug(f"C[{chunk_key}]: Parsing LLM response (length={len(response_text)})")
+
+    # Quick validation: if response is just a single quoted string like '"entities"',
+    # it's invalid
+    stripped = response_text.strip()
+    if stripped.startswith('"') and stripped.endswith('"') and stripped.count('"') == 2:
+        error_msg = f"LLM returned a single quoted string: {stripped[:100]}"
+        logger.error(f"C[{chunk_key}]: {error_msg}")
+        raise ValueError(error_msg)
+
+    # Strategy 1: Try direct JSON parse
+    try:
+        data = json.loads(response_text)
+        logger.debug(f"C[{chunk_key}]: Direct JSON parse succeeded")
+        return data
+    except json.JSONDecodeError as e1:
+        logger.debug(f"C[{chunk_key}]: Direct parse failed: {e1}")
+
+    # Strategy 2: Try to extract JSON from markdown code fence
+    code_fence_patterns = [
+        r"```(?:json)?\s*(\{[\s\S]*?\})\s*```",  # ```json {...} ```
+        r"```(?:json)?\s*(\[[\s\S]*?\])\s*```",  # ```json [...] ```
+    ]
+
+    for pattern in code_fence_patterns:
+        match = re.search(pattern, response_text, re.IGNORECASE)
+        if match:
+            candidate = match.group(1)
+            try:
+                data = json.loads(candidate)
+                logger.debug(f"C[{chunk_key}]: Code fence extraction succeeded")
+                return data
+            except json.JSONDecodeError:
+                logger.debug(f"C[{chunk_key}]: Code fence candidate invalid")
+
+    # Strategy 3: Find first { ... } block
+    brace_match = re.search(r"(\{[\s\S]*\})", response_text)
+    if brace_match:
+        candidate = brace_match.group(1)
+        try:
+            data = json.loads(candidate)
+            logger.debug(f"C[{chunk_key}]: Brace extraction succeeded")
+            return data
+        except json.JSONDecodeError:
+            logger.debug(f"C[{chunk_key}]: Brace candidate invalid")
+
+    # Strategy 4: Use json_repair as final fallback
+    try:
+        data = json_repair.loads(response_text)
+        logger.debug(f"C[{chunk_key}]: json_repair succeeded")
+        return data
+    except Exception as e4:
+        error_msg = (
+            f"All JSON parsing strategies failed. "
+            f"Response preview: {response_text[:500]}... "
+            f"Last error: {str(e4)}"
+        )
+        logger.error(f"C[{chunk_key}]: {error_msg}")
+        raise ValueError(error_msg)
+
+
 async def _process_extraction_result_structured(
     result: str,
     chunk_key: str,
     timestamp: int,
     file_path: str = "unknown_source",
-    access_control_tags: list[str] = None,
+    access_control_tags: list[str] | None = None,
+    parsing_log_storage: BaseKVStorage | None = None,
 ) -> tuple[dict, dict]:
     """
-    Process structured JSON extraction result.
-    
+    Process structured JSON extraction result with robust parsing and logging.
+
     This replaces the delimiter-based _process_extraction_result function
-    with proper JSON schema validation.
+    with proper JSON schema validation and defensive error handling.
+
+    Args:
+        result: Raw LLM response text (JSON string)
+        chunk_key: Chunk identifier for logging
+        timestamp: Unix timestamp for created_at field
+        file_path: Source file path
+        access_control_tags: ACL tags for the chunk
+        parsing_log_storage: Redis storage for logging parsing errors
     """
     if access_control_tags is None:
         access_control_tags = []
-    
+
     maybe_nodes = defaultdict(list)
     maybe_edges = defaultdict(list)
-    
+
     try:
-        # Parse JSON (with repair fallback)
-        try:
-            data = json.loads(result)
-        except json.JSONDecodeError:
-            data = json_repair.loads(result)
-        
+        # Use robust parser with multiple fallback strategies
+        data = _robust_parse_json_from_llm(result, chunk_key)
+        if data is None:
+            raise ValueError("Robust parser returned None")
+
         # Validate against schema
         extraction = EntityExtractionResult.model_validate(data)
-        
+
         # Process entities
         for entity in extraction.entities:
             entity_name = _truncate_entity_identifier(
@@ -928,7 +1065,7 @@ async def _process_extraction_result_structured(
                 chunk_key,
                 "Entity name",
             )
-            
+
             entity_data = {
                 "entity_name": entity_name,
                 "entity_type": entity.entity_type,
@@ -939,7 +1076,7 @@ async def _process_extraction_result_structured(
                 "created_at": timestamp,
             }
             maybe_nodes[entity_name].append(entity_data)
-        
+
         # Process relationships
         for rel in extraction.relationships:
             src_id = _truncate_entity_identifier(
@@ -954,7 +1091,7 @@ async def _process_extraction_result_structured(
                 chunk_key,
                 "Relation entity",
             )
-            
+
             relationship_data = {
                 "src_id": src_id,
                 "tgt_id": tgt_id,
@@ -964,16 +1101,40 @@ async def _process_extraction_result_structured(
                 "file_path": file_path,
                 "access_control_tags": access_control_tags,
                 "created_at": timestamp,
-                "weight": 1.0, 
+                "weight": 1.0,
             }
             maybe_edges[(src_id, tgt_id)].append(relationship_data)
-        
-    except Exception as e:
-        logger.warning(
-            f"{chunk_key}: Failed to parse structured extraction result: {e}"
+
+    except ValueError as ve:
+        # JSON parsing failed - log to Redis for auditing
+        error_msg = f"JSON parsing failed: {str(ve)}"
+        logger.error(f"{chunk_key}: {error_msg}")
+
+        await _log_parsing_error(
+            parsing_log_storage=parsing_log_storage,
+            chunk_key=chunk_key,
+            raw_response=result,
+            error_message=error_msg,
+            error_type="json_parse_error",
         )
         return dict(), dict()
-    
+
+    except Exception as e:
+        # Schema validation or other errors - log to Redis
+        error_msg = f"Extraction processing failed: {type(e).__name__}: {str(e)}"
+        logger.error(f"{chunk_key}: {error_msg}")
+
+        await _log_parsing_error(
+            parsing_log_storage=parsing_log_storage,
+            chunk_key=chunk_key,
+            raw_response=result,
+            error_message=error_msg,
+            error_type="validation_error"
+            if "validation" in str(e).lower()
+            else "processing_error",
+        )
+        return dict(), dict()
+
     return dict(maybe_nodes), dict(maybe_edges)
 
 
@@ -1184,6 +1345,7 @@ async def _rebuild_single_entity(
                 "file_path": GRAPH_FIELD_SEP.join(file_paths)
                 if file_paths
                 else current_entity.get("file_path", "unknown_source"),
+                "access_control_tags": current_entity.get("access_control_tags", []),
                 "created_at": int(time.time()),
                 "truncate": truncation_info,
             }
@@ -1201,6 +1363,7 @@ async def _rebuild_single_entity(
                     "description": final_description,
                     "entity_type": entity_type,
                     "file_path": updated_entity_data["file_path"],
+                    "access_control_tags": updated_entity_data["access_control_tags"],
                 }
             }
 
@@ -1455,12 +1618,13 @@ async def _rebuild_single_relationship(
         logger.warning(f"No relation data found for `{src}-{tgt}`")
         return
 
-    # Merge descriptions and keywords
+    # Merge descriptions, keywords, and access_control_tags
     descriptions = []
     keywords = []
     weights = []
     file_paths_list = []
     seen_paths = set()
+    all_access_control_tags = set()
 
     for rel_data in all_relationship_data:
         if rel_data.get("description"):
@@ -1474,6 +1638,12 @@ async def _rebuild_single_relationship(
             if file_path and file_path not in seen_paths:
                 file_paths_list.append(file_path)
                 seen_paths.add(file_path)
+        # Collect access_control_tags from all relationship data
+        tags = rel_data.get("access_control_tags", [])
+        if isinstance(tags, list):
+            all_access_control_tags.update(tags)
+        elif isinstance(tags, str) and tags:
+            all_access_control_tags.add(tags)
 
     # Apply count limit
     max_file_paths = global_config.get("max_file_paths")
@@ -1531,6 +1701,19 @@ async def _rebuild_single_relationship(
     else:
         truncation_info = ""
 
+    # Merge access_control_tags from current_relationship and all_relationship_data
+    already_access_control_tags = []
+    if current_relationship.get("access_control_tags"):
+        tags = current_relationship["access_control_tags"]
+        if isinstance(tags, list):
+            already_access_control_tags.extend(tags)
+        elif isinstance(tags, str) and tags:
+            already_access_control_tags.append(tags)
+
+    merged_access_control_tags = list(
+        set(filter(None, already_access_control_tags + list(all_access_control_tags)))
+    )
+
     # Update relationship in graph storage
     updated_relationship_data = {
         **current_relationship,
@@ -1543,6 +1726,7 @@ async def _rebuild_single_relationship(
         "file_path": GRAPH_FIELD_SEP.join([fp for fp in file_paths_list if fp])
         if file_paths_list
         else current_relationship.get("file_path", "unknown_source"),
+        "access_control_tags": merged_access_control_tags,
         "truncate": truncation_info,
     }
 
@@ -1565,6 +1749,7 @@ async def _rebuild_single_relationship(
                 "description": node_description,
                 "entity_type": "UNKNOWN",
                 "file_path": node_file_path,
+                "access_control_tags": merged_access_control_tags,
                 "created_at": node_created_at,
                 "truncate": "",
             }
@@ -1592,6 +1777,7 @@ async def _rebuild_single_relationship(
                         "source_id": node_source_id,
                         "entity_type": "UNKNOWN",
                         "file_path": node_file_path,
+                        "access_control_tags": merged_access_control_tags,
                     }
                 }
                 await safe_vdb_operation_with_exception(
@@ -1632,6 +1818,7 @@ async def _rebuild_single_relationship(
                 "description": final_description,
                 "weight": weight,
                 "file_path": updated_relationship_data["file_path"],
+                "access_control_tags": merged_access_control_tags,
             }
         }
 
@@ -1889,8 +2076,10 @@ async def _merge_nodes_then_upsert(
             new_tags.extend(tags)
         elif isinstance(tags, str):
             new_tags.append(tags)
-            
-    access_control_tags = list(set(filter(None, already_access_control_tags + new_tags)))
+
+    access_control_tags = list(
+        set(filter(None, already_access_control_tags + new_tags))
+    )
 
     # 10.Log based on actual LLM usage
     num_fragment = len(description_list)
@@ -1956,6 +2145,7 @@ async def _merge_nodes_then_upsert(
                 "content": entity_content,
                 "source_id": source_id,
                 "file_path": file_path,
+                "access_control_tags": access_control_tags,
             }
         }
         await safe_vdb_operation_with_exception(
@@ -2130,10 +2320,19 @@ async def _merge_edges_then_upsert(
             all_keywords.update(k.strip() for k in keyword_str.split(",") if k.strip())
     # Process new keywords from edges_data
     for edge in edges_data:
-        if edge.get("keywords"):
-            all_keywords.update(
-                k.strip() for k in edge["keywords"].split(",") if k.strip()
-            )
+        keywords_value = edge.get("keywords")
+        if keywords_value:
+            # Handle both list (from JSON extraction) and string (legacy format)
+            if isinstance(keywords_value, list):
+                all_keywords.update(
+                    k.strip()
+                    for k in keywords_value
+                    if isinstance(k, str) and k.strip()
+                )
+            else:
+                all_keywords.update(
+                    k.strip() for k in keywords_value.split(",") if k.strip()
+                )
     # Join all unique keywords with commas
     keywords = ",".join(sorted(all_keywords))
 
@@ -2243,8 +2442,10 @@ async def _merge_edges_then_upsert(
             new_tags.extend(tags)
         elif isinstance(tags, str):
             new_tags.append(tags)
-            
-    access_control_tags = list(set(filter(None, already_access_control_tags + new_tags)))
+
+    access_control_tags = list(
+        set(filter(None, already_access_control_tags + new_tags))
+    )
 
     # 10.Log based on actual LLM usage
 
@@ -2299,6 +2500,7 @@ async def _merge_edges_then_upsert(
                 "description": description,
                 "entity_type": "UNKNOWN",
                 "file_path": file_path,
+                "access_control_tags": access_control_tags,
                 "created_at": node_created_at,
                 "truncate": "",
             }
@@ -2327,6 +2529,7 @@ async def _merge_edges_then_upsert(
                         "source_id": source_id,
                         "entity_type": "UNKNOWN",
                         "file_path": file_path,
+                        "access_control_tags": access_control_tags,
                     }
                 }
                 await safe_vdb_operation_with_exception(
@@ -2345,6 +2548,7 @@ async def _merge_edges_then_upsert(
                     "description": description,
                     "source_id": source_id,
                     "file_path": file_path,
+                    "access_control_tags": access_control_tags,
                     "created_at": node_created_at,
                 }
                 added_entities.append(entity_data)
@@ -2433,6 +2637,9 @@ async def _merge_edges_then_upsert(
                             "file_path": existing_node.get(
                                 "file_path", "unknown_source"
                             ),
+                            "access_control_tags": existing_node.get(
+                                "access_control_tags", []
+                            ),
                         }
                     }
                     await safe_vdb_operation_with_exception(
@@ -2462,6 +2669,7 @@ async def _merge_edges_then_upsert(
             keywords=keywords,
             source_id=source_id,
             file_path=file_path,
+            access_control_tags=access_control_tags,
             created_at=edge_created_at,
             truncate=truncation_info,
         ),
@@ -2505,6 +2713,7 @@ async def _merge_edges_then_upsert(
                 "description": description,
                 "weight": weight,
                 "file_path": file_path,
+                "access_control_tags": access_control_tags,
             }
         }
         await safe_vdb_operation_with_exception(
@@ -2895,6 +3104,7 @@ async def extract_entities(
     pipeline_status_lock=None,
     llm_response_cache: BaseKVStorage | None = None,
     text_chunks_storage: BaseKVStorage | None = None,
+    parsing_log_storage: BaseKVStorage | None = None,
 ) -> list:
     # Check for cancellation at the start of entity extraction
     if pipeline_status is not None and pipeline_status_lock is not None:
@@ -2915,15 +3125,6 @@ async def extract_entities(
     )
 
     examples = "\n".join(PROMPTS["entity_extraction_json_examples"])
-
-    # example_context_base = dict(
-    #     tuple_delimiter=PROMPTS["DEFAULT_TUPLE_DELIMITER"],
-    #     completion_delimiter=PROMPTS["DEFAULT_COMPLETION_DELIMITER"],
-    #     entity_types=", ".join(entity_types),
-    #     language=language,
-    # )
-    # # add example's format
-    # examples = examples.format(**example_context_base)
 
     context_base = dict(
         tuple_delimiter=PROMPTS["DEFAULT_TUPLE_DELIMITER"],
@@ -2955,20 +3156,19 @@ async def extract_entities(
 
         # Create cache keys collector for batch processing
         cache_keys_collector = []
-
         # Get initial extraction
         # Format system prompt without input_text for each chunk (enables OpenAI prompt caching across chunks)
         entity_extraction_system_prompt = PROMPTS[
             "entity_extraction_json_system_prompt"
         ].format(**context_base)
         # Format user prompts with input_text for each chunk
-        entity_extraction_user_prompt = PROMPTS["entity_extraction_json_user_prompt"].format(
-            **{**context_base, "input_text": content}
-        )
-        # Gleaning disabled for JSON mode for now
-        # entity_continue_extraction_user_prompt = PROMPTS[
-        #     "entity_continue_extraction_user_prompt"
-        # ].format(**{**context_base, "input_text": content})
+        entity_extraction_user_prompt = PROMPTS[
+            "entity_extraction_json_user_prompt"
+        ].format(**{**context_base, "input_text": content})
+        # Continue extraction prompt for gleaning phase (JSON mode)
+        entity_continue_extraction_user_prompt = PROMPTS[
+            "entity_continue_extraction_json_user_prompt"
+        ].format(**{**context_base, "input_text": content})
 
         final_result, timestamp = await use_llm_func_with_cache(
             entity_extraction_user_prompt,
@@ -2980,6 +3180,7 @@ async def extract_entities(
             cache_keys_collector=cache_keys_collector,
             response_schema=EntityExtractionResult,
         )
+        logger.info(f"Final Result:\n{final_result}")
 
         history = pack_user_ass_to_openai_messages(
             entity_extraction_user_prompt, final_result
@@ -2992,10 +3193,11 @@ async def extract_entities(
             timestamp,
             file_path,
             access_control_tags=access_control_tags,
+            parsing_log_storage=parsing_log_storage,
         )
 
         # Process additional gleaning results only 1 time when entity_extract_max_gleaning is greater than zero.
-        if False and entity_extract_max_gleaning > 0:
+        if entity_extract_max_gleaning > 0:
             glean_result, timestamp = await use_llm_func_with_cache(
                 entity_continue_extraction_user_prompt,
                 use_llm_func,
@@ -3005,17 +3207,17 @@ async def extract_entities(
                 cache_type="extract",
                 chunk_id=chunk_key,
                 cache_keys_collector=cache_keys_collector,
+                response_schema=EntityExtractionResult,
             )
 
-            # Process gleaning result separately with file path and access control tags
-            glean_nodes, glean_edges = await _process_extraction_result(
+            # Process gleaning result with structured JSON parsing
+            glean_nodes, glean_edges = await _process_extraction_result_structured(
                 glean_result,
                 chunk_key,
                 timestamp,
                 file_path,
                 access_control_tags=access_control_tags,
-                tuple_delimiter=context_base["tuple_delimiter"],
-                completion_delimiter=context_base["completion_delimiter"],
+                parsing_log_storage=parsing_log_storage,
             )
 
             # Merge results - compare description lengths to choose better version
@@ -3074,6 +3276,10 @@ async def extract_entities(
     # Get max async tasks limit from global_config
     chunk_max_async = global_config.get("llm_model_max_async", 4)
     semaphore = asyncio.Semaphore(chunk_max_async)
+    logger.info(
+        f"[LightRAG operate] Chunk processing semaphore initialized "
+        f"with llm_model_max_async={chunk_max_async}"
+    )
 
     async def _process_with_semaphore(chunk):
         async with semaphore:
@@ -3089,8 +3295,15 @@ async def extract_entities(
                 return await _process_single_content(chunk)
             except Exception as e:
                 chunk_id = chunk[0]  # Extract chunk_id from chunk[0]
-                prefixed_exception = create_prefixed_exception(e, chunk_id)
-                raise prefixed_exception from e
+                # Log all the chunk
+                logger.info(f"{chunk}")
+                logger.error(f"Error processing chunk {chunk_id}: {e}")
+                if pipeline_status is not None and pipeline_status_lock is not None:
+                    async with pipeline_status_lock:
+                        msg = f"Error chunk {chunk_id}: {e}"
+                        pipeline_status["latest_message"] = msg
+                        pipeline_status["history_messages"].append(msg)
+                return ({}, {})
 
     tasks = []
     for c in ordered_chunks:
@@ -3440,7 +3653,9 @@ async def extract_keywords_only(
         # Apply higher priority (5) to query relation LLM function
         use_model_func = partial(use_model_func, _priority=5)
 
-    result = await use_model_func(kw_prompt, keyword_extraction=True, response_schema=KeywordExtractionResult)
+    result = await use_model_func(
+        kw_prompt, keyword_extraction=True, response_schema=KeywordExtractionResult
+    )
 
     # 5. Parse out JSON from the LLM response
     result = remove_think_tags(result)
@@ -3515,13 +3730,19 @@ async def _get_vector_context(
     try:
         # Use chunk_top_k if specified, otherwise fall back to top_k
         search_top_k = query_param.chunk_top_k or query_param.top_k
-        cosine_threshold = chunks_vdb.cosine_better_than_threshold
+        # Determine effective threshold (use QueryParam if provided, else VDB default)
+        cosine_threshold = (
+            query_param.cosine_better_than_threshold
+            if query_param.cosine_better_than_threshold is not None
+            else chunks_vdb.cosine_better_than_threshold
+        )
 
         results = await chunks_vdb.query(
             query,
             top_k=search_top_k,
             query_embedding=query_embedding,
             acl_filter=query_param.acl_filter,
+            cosine_threshold=query_param.cosine_better_than_threshold,
         )
         if not results:
             logger.info(
@@ -3536,8 +3757,10 @@ async def _get_vector_context(
                     "content": result["content"],
                     "created_at": result.get("created_at", None),
                     "file_path": result.get("file_path", "unknown_source"),
+                    "full_doc_id": result.get("full_doc_id", ""),
                     "source_type": "vector",  # Mark the source type
                     "chunk_id": result.get("id"),  # Add chunk_id for deduplication
+                    "distance": result.get("distance", 0.0),  # Similarity score
                 }
                 valid_chunks.append(chunk_with_metadata)
 
@@ -3605,6 +3828,7 @@ async def _perform_kg_search(
             knowledge_graph_inst,
             entities_vdb,
             query_param,
+            query_embedding=query_embedding,
         )
 
     elif query_param.mode == "global" and len(hl_keywords) > 0:
@@ -3613,6 +3837,7 @@ async def _perform_kg_search(
             knowledge_graph_inst,
             relationships_vdb,
             query_param,
+            query_embedding=query_embedding,
         )
 
     else:  # hybrid or mix mode
@@ -3622,6 +3847,7 @@ async def _perform_kg_search(
                 knowledge_graph_inst,
                 entities_vdb,
                 query_param,
+                query_embedding=query_embedding,
             )
         if len(hl_keywords) > 0:
             global_relations, global_entities = await _get_edge_data(
@@ -3629,6 +3855,7 @@ async def _perform_kg_search(
                 knowledge_graph_inst,
                 relationships_vdb,
                 query_param,
+                query_embedding=query_embedding,
             )
 
         # Get vector chunks for mix mode
@@ -3954,7 +4181,9 @@ async def _merge_all_chunks(
                     {
                         "content": chunk["content"],
                         "file_path": chunk.get("file_path", "unknown_source"),
+                        "full_doc_id": chunk.get("full_doc_id", ""),
                         "chunk_id": chunk_id,
+                        "distance": chunk.get("distance", 0.0),
                     }
                 )
 
@@ -3968,7 +4197,9 @@ async def _merge_all_chunks(
                     {
                         "content": chunk["content"],
                         "file_path": chunk.get("file_path", "unknown_source"),
+                        "full_doc_id": chunk.get("full_doc_id", ""),
                         "chunk_id": chunk_id,
+                        "distance": chunk.get("distance", 0.0),
                     }
                 )
 
@@ -3982,7 +4213,9 @@ async def _merge_all_chunks(
                     {
                         "content": chunk["content"],
                         "file_path": chunk.get("file_path", "unknown_source"),
+                        "full_doc_id": chunk.get("full_doc_id", ""),
                         "chunk_id": chunk_id,
+                        "distance": chunk.get("distance", 0.0),
                     }
                 )
 
@@ -4301,14 +4534,26 @@ async def _get_node_data(
     knowledge_graph_inst: BaseGraphStorage,
     entities_vdb: BaseVectorStorage,
     query_param: QueryParam,
+    query_embedding: list[float] = None,
 ):
+    # Determine effective threshold (use QueryParam if provided, else VDB default)
+    effective_threshold = (
+        query_param.cosine_better_than_threshold
+        if query_param.cosine_better_than_threshold is not None
+        else entities_vdb.cosine_better_than_threshold
+    )
+
     # get similar entities
     logger.info(
-        f"Query nodes: {query} (top_k:{query_param.top_k}, cosine:{entities_vdb.cosine_better_than_threshold})"
+        f"Query nodes: {query} (top_k:{query_param.top_k}, cosine:{effective_threshold})"
     )
 
     results = await entities_vdb.query(
-        query, top_k=query_param.top_k, acl_filter=query_param.acl_filter
+        query,
+        top_k=query_param.top_k,
+        query_embedding=query_embedding,
+        acl_filter=query_param.acl_filter,
+        cosine_threshold=query_param.cosine_better_than_threshold,
     )
 
     if not len(results):
@@ -4588,13 +4833,25 @@ async def _get_edge_data(
     knowledge_graph_inst: BaseGraphStorage,
     relationships_vdb: BaseVectorStorage,
     query_param: QueryParam,
+    query_embedding: list[float] = None,
 ):
+    # Determine effective threshold (use QueryParam if provided, else VDB default)
+    effective_threshold = (
+        query_param.cosine_better_than_threshold
+        if query_param.cosine_better_than_threshold is not None
+        else relationships_vdb.cosine_better_than_threshold
+    )
+
     logger.info(
-        f"Query edges: {keywords} (top_k:{query_param.top_k}, cosine:{relationships_vdb.cosine_better_than_threshold})"
+        f"Query edges: {keywords} (top_k:{query_param.top_k}, cosine:{effective_threshold})"
     )
 
     results = await relationships_vdb.query(
-        keywords, top_k=query_param.top_k, acl_filter=query_param.acl_filter
+        keywords,
+        top_k=query_param.top_k,
+        query_embedding=query_embedding,
+        acl_filter=query_param.acl_filter,
+        cosine_threshold=query_param.cosine_better_than_threshold,
     )
 
     if not len(results):
