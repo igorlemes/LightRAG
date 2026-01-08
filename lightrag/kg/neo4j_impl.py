@@ -289,6 +289,21 @@ class Neo4JStorage(BaseGraphStorage):
                             f"[{self.workspace}] Failed to create access_control_tags index: {str(e)}"
                         )
 
+                    # Create indexes for relationship query optimization
+                    for field in ["src_id", "tgt_id", "source_file_id"]:
+                        try:
+                            async with self._driver.session(database=database) as session:
+                                await session.run(
+                                    f"CREATE INDEX IF NOT EXISTS FOR (n:`{workspace_label}`) ON (n.{field})"
+                                )
+                                logger.debug(
+                                    f"[{self.workspace}] Ensured index on {field} for {workspace_label}"
+                                )
+                        except Exception as e:
+                            logger.warning(
+                                f"[{self.workspace}] Failed to create {field} index: {str(e)}"
+                            )
+
                     # Create full-text index for entity_id for faster text searches
                     await self._create_fulltext_index(
                         self._driver, self._DATABASE, workspace_label

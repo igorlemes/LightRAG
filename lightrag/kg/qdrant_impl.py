@@ -485,20 +485,30 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                 return
 
             try:
-                # Create QdrantClient if not already created
+                # Try to use shared client pool for connection reuse
+                # This avoids creating a new client per tenant/namespace
                 if self._client is None:
-                    self._client = QdrantClient(
-                        url=os.environ.get(
-                            "QDRANT_URL", config.get("qdrant", "uri", fallback=None)
-                        ),
-                        api_key=os.environ.get(
-                            "QDRANT_API_KEY",
-                            config.get("qdrant", "apikey", fallback=None),
-                        ),
-                    )
-                    logger.debug(
-                        f"[{self.workspace}] QdrantClient created successfully"
-                    )
+                    try:
+                        # Try to import the shared pool (optional dependency)
+                        from src.infra.qdrant_pool import get_shared_qdrant_client
+                        self._client = get_shared_qdrant_client()
+                        logger.debug(
+                            f"[{self.workspace}] Using shared QdrantClient pool"
+                        )
+                    except ImportError:
+                        # Fallback: Create a new client (standalone LightRAG usage)
+                        self._client = QdrantClient(
+                            url=os.environ.get(
+                                "QDRANT_URL", config.get("qdrant", "uri", fallback=None)
+                            ),
+                            api_key=os.environ.get(
+                                "QDRANT_API_KEY",
+                                config.get("qdrant", "apikey", fallback=None),
+                            ),
+                        )
+                        logger.debug(
+                            f"[{self.workspace}] QdrantClient created (no pooling)"
+                        )
 
                 # Setup collection (create if not exists and configure indexes)
                 # Pass namespace and workspace for backward-compatible migration support
@@ -513,7 +523,7 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                     ),
                     hnsw_config=models.HnswConfigDiff(
                         payload_m=16,
-                        m=0,
+                        m=16,  # Increased from 0 for better recall (slight memory tradeoff)
                     ),
                     model_suffix=self.model_suffix,
                 )
