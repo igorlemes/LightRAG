@@ -1,8 +1,7 @@
 """
 LightRAG Operations Module
 
-This module contains the core operations for LightRAG, split from the monolithic
-operate.py for better maintainability and testability.
+This module contains the core operations for LightRAG.
 
 Submodules:
 - chunking: Text chunking utilities

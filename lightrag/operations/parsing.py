@@ -566,12 +566,3 @@ async def process_extraction_result(
             maybe_edges[(truncated_source, truncated_target)].append(relationship_data)
 
     return dict(maybe_nodes), dict(maybe_edges)
-
-
-# Backward compatibility aliases
-_log_parsing_error = log_parsing_error
-_robust_parse_json_from_llm = robust_parse_json_from_llm
-_process_extraction_result_structured = process_extraction_result_structured
-_process_extraction_result = process_extraction_result
-_handle_single_entity_extraction = handle_single_entity_extraction
-_handle_single_relationship_extraction = handle_single_relationship_extraction
