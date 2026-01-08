@@ -69,7 +69,7 @@ class Neo4JStorage(BaseGraphStorage):
         neo4j_workspace = os.environ.get("NEO4J_WORKSPACE")
         if neo4j_workspace and neo4j_workspace.strip():
             logger.info(
-                f"Using NEO4J_WORKSPACE environment variable: '{neo4j_workspace}' (overriding '{self.workspace}/{self.namespace}')"
+                f"Using NEO4J_WORKSPACE environment variable: '{neo4j_workspace}' (overriding workspace)"
             )
             workspace = neo4j_workspace
 
@@ -83,7 +83,18 @@ class Neo4JStorage(BaseGraphStorage):
             global_config=global_config,
             embedding_func=embedding_func,
         )
-        self._driver = None
+        
+        # Check if an external driver is provided via global_config
+        external_driver = global_config.get("neo4j_driver")
+        if external_driver is not None:
+            self._driver = external_driver
+            self._owns_driver = False  # Don't close driver we don't own
+            logger.info(
+                f"[{workspace}] Using shared Neo4j driver from pool"
+            )
+        else:
+            self._driver = None
+            self._owns_driver = True  # We own and will close this driver
 
     def _get_workspace_label(self) -> str:
         """Return workspace label (guaranteed non-empty during initialization)"""
@@ -119,64 +130,7 @@ class Neo4JStorage(BaseGraphStorage):
 
     async def initialize(self):
         async with get_data_init_lock():
-            URI = self.global_config.get(
-                "neo4j_uri",
-                os.environ.get("NEO4J_URI", config.get("neo4j", "uri", fallback=None)),
-            )
-            USERNAME = self.global_config.get(
-                "neo4j_username",
-                os.environ.get(
-                    "NEO4J_USERNAME", config.get("neo4j", "username", fallback=None)
-                ),
-            )
-            PASSWORD = self.global_config.get(
-                "neo4j_password",
-                os.environ.get(
-                    "NEO4J_PASSWORD", config.get("neo4j", "password", fallback=None)
-                ),
-            )
-            MAX_CONNECTION_POOL_SIZE = int(
-                os.environ.get(
-                    "NEO4J_MAX_CONNECTION_POOL_SIZE",
-                    config.get("neo4j", "connection_pool_size", fallback=100),
-                )
-            )
-            CONNECTION_TIMEOUT = float(
-                os.environ.get(
-                    "NEO4J_CONNECTION_TIMEOUT",
-                    config.get("neo4j", "connection_timeout", fallback=30.0),
-                ),
-            )
-            CONNECTION_ACQUISITION_TIMEOUT = float(
-                os.environ.get(
-                    "NEO4J_CONNECTION_ACQUISITION_TIMEOUT",
-                    config.get(
-                        "neo4j", "connection_acquisition_timeout", fallback=30.0
-                    ),
-                ),
-            )
-            MAX_TRANSACTION_RETRY_TIME = float(
-                os.environ.get(
-                    "NEO4J_MAX_TRANSACTION_RETRY_TIME",
-                    config.get("neo4j", "max_transaction_retry_time", fallback=30.0),
-                ),
-            )
-            MAX_CONNECTION_LIFETIME = float(
-                os.environ.get(
-                    "NEO4J_MAX_CONNECTION_LIFETIME",
-                    config.get("neo4j", "max_connection_lifetime", fallback=300.0),
-                ),
-            )
-            LIVENESS_CHECK_TIMEOUT = float(
-                os.environ.get(
-                    "NEO4J_LIVENESS_CHECK_TIMEOUT",
-                    config.get("neo4j", "liveness_check_timeout", fallback=30.0),
-                ),
-            )
-            KEEP_ALIVE = os.environ.get(
-                "NEO4J_KEEP_ALIVE",
-                config.get("neo4j", "keep_alive", fallback="true"),
-            ).lower() in ("true", "1", "yes", "on")
+            # Determine database name first
             DATABASE = self.global_config.get(
                 "neo4j_database",
                 os.environ.get(
@@ -184,18 +138,79 @@ class Neo4JStorage(BaseGraphStorage):
                 ),
             )
             """The default value approach for the DATABASE is only intended to maintain compatibility with legacy practices."""
+            
+            # Only create driver if we don't already have one (external driver case)
+            if self._driver is None:
+                URI = self.global_config.get(
+                    "neo4j_uri",
+                    os.environ.get("NEO4J_URI", config.get("neo4j", "uri", fallback=None)),
+                )
+                USERNAME = self.global_config.get(
+                    "neo4j_username",
+                    os.environ.get(
+                        "NEO4J_USERNAME", config.get("neo4j", "username", fallback=None)
+                    ),
+                )
+                PASSWORD = self.global_config.get(
+                    "neo4j_password",
+                    os.environ.get(
+                        "NEO4J_PASSWORD", config.get("neo4j", "password", fallback=None)
+                    ),
+                )
+                MAX_CONNECTION_POOL_SIZE = int(
+                    os.environ.get(
+                        "NEO4J_MAX_CONNECTION_POOL_SIZE",
+                        config.get("neo4j", "connection_pool_size", fallback=100),
+                    )
+                )
+                CONNECTION_TIMEOUT = float(
+                    os.environ.get(
+                        "NEO4J_CONNECTION_TIMEOUT",
+                        config.get("neo4j", "connection_timeout", fallback=30.0),
+                    ),
+                )
+                CONNECTION_ACQUISITION_TIMEOUT = float(
+                    os.environ.get(
+                        "NEO4J_CONNECTION_ACQUISITION_TIMEOUT",
+                        config.get(
+                            "neo4j", "connection_acquisition_timeout", fallback=30.0
+                        ),
+                    ),
+                )
+                MAX_TRANSACTION_RETRY_TIME = float(
+                    os.environ.get(
+                        "NEO4J_MAX_TRANSACTION_RETRY_TIME",
+                        config.get("neo4j", "max_transaction_retry_time", fallback=30.0),
+                    ),
+                )
+                MAX_CONNECTION_LIFETIME = float(
+                    os.environ.get(
+                        "NEO4J_MAX_CONNECTION_LIFETIME",
+                        config.get("neo4j", "max_connection_lifetime", fallback=300.0),
+                    ),
+                )
+                LIVENESS_CHECK_TIMEOUT = float(
+                    os.environ.get(
+                        "NEO4J_LIVENESS_CHECK_TIMEOUT",
+                        config.get("neo4j", "liveness_check_timeout", fallback=30.0),
+                    ),
+                )
+                KEEP_ALIVE = os.environ.get(
+                    "NEO4J_KEEP_ALIVE",
+                    config.get("neo4j", "keep_alive", fallback="true"),
+                ).lower() in ("true", "1", "yes", "on")
 
-            self._driver: AsyncDriver = AsyncGraphDatabase.driver(
-                URI,
-                auth=(USERNAME, PASSWORD),
-                max_connection_pool_size=MAX_CONNECTION_POOL_SIZE,
-                connection_timeout=CONNECTION_TIMEOUT,
-                connection_acquisition_timeout=CONNECTION_ACQUISITION_TIMEOUT,
-                max_transaction_retry_time=MAX_TRANSACTION_RETRY_TIME,
-                max_connection_lifetime=MAX_CONNECTION_LIFETIME,
-                liveness_check_timeout=LIVENESS_CHECK_TIMEOUT,
-                keep_alive=KEEP_ALIVE,
-            )
+                self._driver: AsyncDriver = AsyncGraphDatabase.driver(
+                    URI,
+                    auth=(USERNAME, PASSWORD),
+                    max_connection_pool_size=MAX_CONNECTION_POOL_SIZE,
+                    connection_timeout=CONNECTION_TIMEOUT,
+                    connection_acquisition_timeout=CONNECTION_ACQUISITION_TIMEOUT,
+                    max_transaction_retry_time=MAX_TRANSACTION_RETRY_TIME,
+                    max_connection_lifetime=MAX_CONNECTION_LIFETIME,
+                    liveness_check_timeout=LIVENESS_CHECK_TIMEOUT,
+                    keep_alive=KEEP_ALIVE,
+                )
 
             # Try to connect to the database and create it if it doesn't exist
             for database in (DATABASE, None):
@@ -448,7 +463,8 @@ class Neo4JStorage(BaseGraphStorage):
 
     async def finalize(self):
         """Close the Neo4j driver and release all resources"""
-        if self._driver:
+        # Only close driver if we own it (not using shared pool)
+        if self._driver and getattr(self, "_owns_driver", True):
             await self._driver.close()
             self._driver = None
 
@@ -1187,6 +1203,158 @@ class Neo4JStorage(BaseGraphStorage):
                 await session.execute_write(execute_upsert)
         except Exception as e:
             logger.error(f"[{self.workspace}] Error during edge upsert: {str(e)}")
+            raise
+
+    @retry(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=1, min=4, max=10),
+        retry=retry_if_exception_type(
+            (
+                neo4jExceptions.ServiceUnavailable,
+                neo4jExceptions.TransientError,
+                neo4jExceptions.WriteServiceUnavailable,
+                neo4jExceptions.ClientError,
+                neo4jExceptions.SessionExpired,
+                ConnectionResetError,
+                OSError,
+            )
+        ),
+    )
+    async def upsert_nodes_batch(
+        self, nodes: list[tuple[str, dict[str, Any]]]
+    ) -> None:
+        """
+        Batch upsert multiple nodes in a single transaction.
+        
+        This is significantly more efficient than calling upsert_node individually
+        as it reduces Neo4j round trips from O(n) to O(1).
+
+        Args:
+            nodes: List of (node_id, node_data) tuples where:
+                   - node_id: The unique identifier for the node
+                   - node_data: Dictionary of node properties (must include entity_id and entity_type)
+        """
+        if not nodes:
+            return
+            
+        workspace_label = self._get_workspace_label()
+        
+        # Prepare batch data with entity_id as identifier
+        batch_data = []
+        for node_id, node_data in nodes:
+            if "entity_id" not in node_data:
+                raise ValueError("Neo4j: node properties must contain an 'entity_id' field")
+            batch_data.append({
+                "entity_id": node_id,
+                "properties": node_data,
+                "entity_type": node_data.get("entity_type", "UNKNOWN"),
+            })
+        
+        try:
+            async with self._driver.session(database=self._DATABASE) as session:
+
+                async def execute_batch_upsert(tx: AsyncManagedTransaction):
+                    # Use UNWIND for batch processing
+                    query = f"""
+                    UNWIND $batch AS item
+                    MERGE (n:`{workspace_label}` {{entity_id: item.entity_id}})
+                    SET n += item.properties
+                    WITH n, item
+                    CALL apoc.create.addLabels(n, [item.entity_type]) YIELD node
+                    RETURN count(*) as updated
+                    """
+                    try:
+                        result = await tx.run(query, batch=batch_data)
+                        await result.consume()
+                    except neo4jExceptions.ClientError as apoc_error:
+                        # Fallback if APOC is not available - use individual SET for labels
+                        if "apoc" in str(apoc_error).lower():
+                            logger.warning(
+                                f"[{self.workspace}] APOC not available, using fallback batch upsert"
+                            )
+                            # Fallback query without APOC
+                            fallback_query = f"""
+                            UNWIND $batch AS item
+                            MERGE (n:`{workspace_label}` {{entity_id: item.entity_id}})
+                            SET n += item.properties
+                            RETURN count(*) as updated
+                            """
+                            result = await tx.run(fallback_query, batch=batch_data)
+                            await result.consume()
+                        else:
+                            raise
+
+                await session.execute_write(execute_batch_upsert)
+                logger.debug(
+                    f"[{self.workspace}] Batch upserted {len(nodes)} nodes"
+                )
+        except Exception as e:
+            logger.error(f"[{self.workspace}] Error during batch node upsert: {str(e)}")
+            raise
+
+    @retry(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=1, min=4, max=10),
+        retry=retry_if_exception_type(
+            (
+                neo4jExceptions.ServiceUnavailable,
+                neo4jExceptions.TransientError,
+                neo4jExceptions.WriteServiceUnavailable,
+                neo4jExceptions.ClientError,
+                neo4jExceptions.SessionExpired,
+                ConnectionResetError,
+                OSError,
+            )
+        ),
+    )
+    async def upsert_edges_batch(
+        self, edges: list[tuple[str, str, dict[str, Any]]]
+    ) -> None:
+        """
+        Batch upsert multiple edges in a single transaction.
+        
+        This is significantly more efficient than calling upsert_edge individually
+        as it reduces Neo4j round trips from O(n) to O(1).
+
+        Args:
+            edges: List of (source_node_id, target_node_id, edge_data) tuples
+        """
+        if not edges:
+            return
+            
+        workspace_label = self._get_workspace_label()
+        
+        # Prepare batch data
+        batch_data = [
+            {
+                "source_id": src,
+                "target_id": tgt,
+                "properties": props,
+            }
+            for src, tgt, props in edges
+        ]
+        
+        try:
+            async with self._driver.session(database=self._DATABASE) as session:
+
+                async def execute_batch_upsert(tx: AsyncManagedTransaction):
+                    query = f"""
+                    UNWIND $batch AS item
+                    MATCH (source:`{workspace_label}` {{entity_id: item.source_id}})
+                    MATCH (target:`{workspace_label}` {{entity_id: item.target_id}})
+                    MERGE (source)-[r:DIRECTED]-(target)
+                    SET r += item.properties
+                    RETURN count(*) as updated
+                    """
+                    result = await tx.run(query, batch=batch_data)
+                    await result.consume()
+
+                await session.execute_write(execute_batch_upsert)
+                logger.debug(
+                    f"[{self.workspace}] Batch upserted {len(edges)} edges"
+                )
+        except Exception as e:
+            logger.error(f"[{self.workspace}] Error during batch edge upsert: {str(e)}")
             raise
 
     async def get_knowledge_graph(
