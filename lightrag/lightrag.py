@@ -83,7 +83,7 @@ from lightrag.kg.shared_storage import (
     set_default_workspace,
 )
 from lightrag.namespace import NameSpace
-from lightrag.operate import (
+from lightrag.operations import (
     chunking_by_token_size,
     extract_entities,
     kg_query,
@@ -536,16 +536,20 @@ class LightRAG:
         # Temporarily unset unpickleable objects to avoid asdict deepcopy errors
         self.embedding_func = None
         self.llm_model_func = None
+        original_addon_params = self.addon_params
+        self.addon_params = {}
 
         global_config = asdict(self)
 
         # Restore original objects
         self.embedding_func = original_embedding_func
         self.llm_model_func = original_llm_model_func
+        self.addon_params = original_addon_params
 
         # Update global_config with original objects
         global_config["embedding_func"] = original_embedding_func
         global_config["llm_model_func"] = original_llm_model_func
+        global_config["addon_params"] = original_addon_params
 
         # Merge addon_params into global_config
         if self.addon_params:
@@ -577,13 +581,14 @@ class LightRAG:
         self.graph_storage_cls: type[BaseGraphStorage] = self._get_storage_class(
             self.graph_storage
         )  # type: ignore
+
         self.key_string_value_json_storage_cls = partial(  # type: ignore
             self.key_string_value_json_storage_cls, global_config=global_config
         )
-        self.vector_db_storage_cls = partial(  # type: ignore
+        self.vector_db_storage_cls = partial(
             self.vector_db_storage_cls, global_config=global_config
         )
-        self.graph_storage_cls = partial(  # type: ignore
+        self.graph_storage_cls = partial(
             self.graph_storage_cls, global_config=global_config
         )
 
@@ -1125,6 +1130,40 @@ class LightRAG:
         return await self.chunk_entity_relation_graph.get_knowledge_graph(
             node_label, max_depth, max_nodes
         )
+
+    def _get_global_config(self) -> dict[str, Any]:
+        """
+        Safely convert LightRAG instance to a config dictionary.
+        Handles unpickleable objects (like Neo4j driver or thread locks) 
+        that would cause asdict() to fail with recursive deepcopy.
+        """
+        # Temporarily unset unpickleable objects
+        original_embedding_func = self.embedding_func
+        original_llm_model_func = self.llm_model_func
+        original_addon_params = self.addon_params
+        
+        self.embedding_func = None
+        self.llm_model_func = None
+        self.addon_params = {}
+
+        try:
+            global_config = asdict(self)
+        finally:
+            # Always restore original objects
+            self.embedding_func = original_embedding_func
+            self.llm_model_func = original_llm_model_func
+            self.addon_params = original_addon_params
+
+        # Update global_config with original objects
+        global_config["embedding_func"] = original_embedding_func
+        global_config["llm_model_func"] = original_llm_model_func
+        global_config["addon_params"] = original_addon_params
+        
+        # Merge addon_params into global_config root (legacy behavior)
+        if original_addon_params:
+            global_config.update(original_addon_params)
+            
+        return global_config
 
     def _get_storage_class(self, storage_name: str) -> Callable[..., Any]:
         # Direct imports for default storage implementations
@@ -2090,7 +2129,7 @@ class LightRAG:
                                     knowledge_graph_inst=self.chunk_entity_relation_graph,
                                     entity_vdb=self.entities_vdb,
                                     relationships_vdb=self.relationships_vdb,
-                                    global_config=asdict(self),
+                                    global_config=self._get_global_config(),
                                     full_entities_storage=self.full_entities,
                                     full_relations_storage=self.full_relations,
                                     doc_id=doc_id,
@@ -2273,7 +2312,7 @@ class LightRAG:
         try:
             chunk_results = await extract_entities(
                 chunk,
-                global_config=asdict(self),
+                global_config=self._get_global_config(),
                 pipeline_status=pipeline_status,
                 pipeline_status_lock=pipeline_status_lock,
                 llm_response_cache=self.llm_response_cache,
@@ -2689,7 +2728,7 @@ class LightRAG:
             actual data is nested under the 'data' field, with 'status' and 'message'
             fields at the top level.
         """
-        global_config = asdict(self)
+        global_config = self._get_global_config()
 
         # Create a copy of param to avoid modifying the original
         data_param = QueryParam(
@@ -2809,7 +2848,7 @@ class LightRAG:
         """
         logger.debug(f"[aquery_llm] Query param: {param}")
 
-        global_config = asdict(self)
+        global_config = self._get_global_config()
 
         try:
             query_result = None
@@ -3781,7 +3820,7 @@ class LightRAG:
                         relationships_vdb=self.relationships_vdb,
                         text_chunks_storage=self.text_chunks,
                         llm_response_cache=self.llm_response_cache,
-                        global_config=asdict(self),
+                        global_config=self._get_global_config(),
                         pipeline_status=pipeline_status,
                         pipeline_status_lock=pipeline_status_lock,
                         entity_chunks_storage=self.entity_chunks,

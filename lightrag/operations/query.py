@@ -8,9 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 import time
-from collections import Counter, defaultdict
 from functools import partial
 from pathlib import Path
 from typing import Any, AsyncIterator, Literal, overload
@@ -21,49 +19,37 @@ from lightrag.base import (
     BaseGraphStorage,
     BaseKVStorage,
     BaseVectorStorage,
+    QueryContextResult,
     QueryParam,
     QueryResult,
-    TextChunkSchema,
 )
 from lightrag.constants import (
-    DEFAULT_ENTITY_NAME_MAX_LENGTH,
-    DEFAULT_ENTITY_TYPES,
-    DEFAULT_FILE_PATH_MORE_PLACEHOLDER,
-    DEFAULT_MAX_FILE_PATHS,
+    DEFAULT_KG_CHUNK_PICK_METHOD,
+    DEFAULT_MAX_ENTITY_TOKENS,
+    DEFAULT_MAX_RELATION_TOKENS,
+    DEFAULT_MAX_TOTAL_TOKENS,
+    DEFAULT_RELATED_CHUNK_NUMBER,
     DEFAULT_SUMMARY_LANGUAGE,
     GRAPH_FIELD_SEP,
-    SOURCE_IDS_LIMIT_METHOD_FIFO,
-    SOURCE_IDS_LIMIT_METHOD_KEEP,
 )
-from lightrag.exceptions import (
-    ChunkTokenLimitExceededError,
-    PipelineCancelledException,
-)
-from lightrag.kg.shared_storage import get_storage_keyed_lock
 from lightrag.prompt import PROMPTS
-from lightrag.types import EntityExtractionResult, KeywordExtractionResult
+from lightrag.types import KeywordExtractionResult
 from lightrag.utils import (
     CacheData,
     Tokenizer,
-    apply_source_ids_limit,
     compute_args_hash,
-    compute_mdhash_id,
     convert_to_user_format,
-    create_prefixed_exception,
-    fix_tuple_delimiter_corruption,
+    generate_reference_list_from_chunks,
     logger,
-    make_relation_chunk_key,
-    merge_source_ids,
-    pack_user_ass_to_openai_messages,
-    safe_vdb_operation_with_exception,
-    sanitize_and_normalize_extracted_text,
+    pick_by_vector_similarity,
+    pick_by_weighted_polling,
+    process_chunks_unified,
     split_string_by_multi_markers,
     truncate_list_by_token_size,
-    update_chunk_cache_list,
-    use_llm_func_with_cache,
 )
 
 load_dotenv(dotenv_path=Path(__file__).resolve().parent.parent / ".env", override=False)
+
 
 async def kg_query(
     query: str,

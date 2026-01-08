@@ -83,15 +83,13 @@ class Neo4JStorage(BaseGraphStorage):
             global_config=global_config,
             embedding_func=embedding_func,
         )
-        
+
         # Check if an external driver is provided via global_config
         external_driver = global_config.get("neo4j_driver")
         if external_driver is not None:
             self._driver = external_driver
             self._owns_driver = False  # Don't close driver we don't own
-            logger.info(
-                f"[{workspace}] Using shared Neo4j driver from pool"
-            )
+            logger.info(f"[{workspace}] Using shared Neo4j driver from pool")
         else:
             self._driver = None
             self._owns_driver = True  # We own and will close this driver
@@ -138,13 +136,15 @@ class Neo4JStorage(BaseGraphStorage):
                 ),
             )
             """The default value approach for the DATABASE is only intended to maintain compatibility with legacy practices."""
-            
+
+            # Get URI for logging purposes (needed even when driver is already set)
+            URI = self.global_config.get(
+                "neo4j_uri",
+                os.environ.get("NEO4J_URI", config.get("neo4j", "uri", fallback=None)),
+            )
+
             # Only create driver if we don't already have one (external driver case)
             if self._driver is None:
-                URI = self.global_config.get(
-                    "neo4j_uri",
-                    os.environ.get("NEO4J_URI", config.get("neo4j", "uri", fallback=None)),
-                )
                 USERNAME = self.global_config.get(
                     "neo4j_username",
                     os.environ.get(
@@ -180,7 +180,9 @@ class Neo4JStorage(BaseGraphStorage):
                 MAX_TRANSACTION_RETRY_TIME = float(
                     os.environ.get(
                         "NEO4J_MAX_TRANSACTION_RETRY_TIME",
-                        config.get("neo4j", "max_transaction_retry_time", fallback=30.0),
+                        config.get(
+                            "neo4j", "max_transaction_retry_time", fallback=30.0
+                        ),
                     ),
                 )
                 MAX_CONNECTION_LIFETIME = float(
@@ -307,7 +309,9 @@ class Neo4JStorage(BaseGraphStorage):
                     # Create indexes for relationship query optimization
                     for field in ["src_id", "tgt_id", "source_file_id"]:
                         try:
-                            async with self._driver.session(database=database) as session:
+                            async with self._driver.session(
+                                database=database
+                            ) as session:
                                 await session.run(
                                     f"CREATE INDEX IF NOT EXISTS FOR (n:`{workspace_label}`) ON (n.{field})"
                                 )
@@ -1220,12 +1224,10 @@ class Neo4JStorage(BaseGraphStorage):
             )
         ),
     )
-    async def upsert_nodes_batch(
-        self, nodes: list[tuple[str, dict[str, Any]]]
-    ) -> None:
+    async def upsert_nodes_batch(self, nodes: list[tuple[str, dict[str, Any]]]) -> None:
         """
         Batch upsert multiple nodes in a single transaction.
-        
+
         This is significantly more efficient than calling upsert_node individually
         as it reduces Neo4j round trips from O(n) to O(1).
 
@@ -1236,20 +1238,24 @@ class Neo4JStorage(BaseGraphStorage):
         """
         if not nodes:
             return
-            
+
         workspace_label = self._get_workspace_label()
-        
+
         # Prepare batch data with entity_id as identifier
         batch_data = []
         for node_id, node_data in nodes:
             if "entity_id" not in node_data:
-                raise ValueError("Neo4j: node properties must contain an 'entity_id' field")
-            batch_data.append({
-                "entity_id": node_id,
-                "properties": node_data,
-                "entity_type": node_data.get("entity_type", "UNKNOWN"),
-            })
-        
+                raise ValueError(
+                    "Neo4j: node properties must contain an 'entity_id' field"
+                )
+            batch_data.append(
+                {
+                    "entity_id": node_id,
+                    "properties": node_data,
+                    "entity_type": node_data.get("entity_type", "UNKNOWN"),
+                }
+            )
+
         try:
             async with self._driver.session(database=self._DATABASE) as session:
 
@@ -1285,9 +1291,7 @@ class Neo4JStorage(BaseGraphStorage):
                             raise
 
                 await session.execute_write(execute_batch_upsert)
-                logger.debug(
-                    f"[{self.workspace}] Batch upserted {len(nodes)} nodes"
-                )
+                logger.debug(f"[{self.workspace}] Batch upserted {len(nodes)} nodes")
         except Exception as e:
             logger.error(f"[{self.workspace}] Error during batch node upsert: {str(e)}")
             raise
@@ -1312,7 +1316,7 @@ class Neo4JStorage(BaseGraphStorage):
     ) -> None:
         """
         Batch upsert multiple edges in a single transaction.
-        
+
         This is significantly more efficient than calling upsert_edge individually
         as it reduces Neo4j round trips from O(n) to O(1).
 
@@ -1321,9 +1325,9 @@ class Neo4JStorage(BaseGraphStorage):
         """
         if not edges:
             return
-            
+
         workspace_label = self._get_workspace_label()
-        
+
         # Prepare batch data
         batch_data = [
             {
@@ -1333,7 +1337,7 @@ class Neo4JStorage(BaseGraphStorage):
             }
             for src, tgt, props in edges
         ]
-        
+
         try:
             async with self._driver.session(database=self._DATABASE) as session:
 
@@ -1350,9 +1354,7 @@ class Neo4JStorage(BaseGraphStorage):
                     await result.consume()
 
                 await session.execute_write(execute_batch_upsert)
-                logger.debug(
-                    f"[{self.workspace}] Batch upserted {len(edges)} edges"
-                )
+                logger.debug(f"[{self.workspace}] Batch upserted {len(edges)} edges")
         except Exception as e:
             logger.error(f"[{self.workspace}] Error during batch edge upsert: {str(e)}")
             raise
