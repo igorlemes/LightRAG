@@ -13,6 +13,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, AsyncIterator, Literal, overload
 
+import json_repair
 from dotenv import load_dotenv
 
 from lightrag.base import (
@@ -40,10 +41,13 @@ from lightrag.utils import (
     compute_args_hash,
     convert_to_user_format,
     generate_reference_list_from_chunks,
+    handle_cache,
     logger,
     pick_by_vector_similarity,
     pick_by_weighted_polling,
     process_chunks_unified,
+    remove_think_tags,
+    save_to_cache,
     split_string_by_multi_markers,
     truncate_list_by_token_size,
 )
