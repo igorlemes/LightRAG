@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import aiohttp
@@ -564,6 +565,8 @@ async def deepinfra_rerank(
         >>> for r in results:
         ...     print(f"Index: {r['index']}, Score: {r['relevance_score']:.4f}")
     """
+    start_time = time.time()
+
     if api_key is None:
         api_key = os.getenv("DEEPINFRA_API_KEY") or os.getenv("RERANK_BINDING_API_KEY")
 
@@ -587,7 +590,8 @@ async def deepinfra_rerank(
 
     if enable_chunking:
         documents, doc_indices = chunk_documents_for_rerank(
-            documents, max_tokens=max_tokens_per_doc
+            documents,
+            max_tokens=max_tokens_per_doc,
         )
         logger.debug(
             f"Chunked {len(original_documents)} documents into {len(documents)} chunks"
@@ -685,6 +689,12 @@ async def deepinfra_rerank(
             # Apply top_n limit
             if top_n is not None and len(standardized_results) > top_n:
                 standardized_results = standardized_results[:top_n]
+
+            elapsed = time.time() - start_time
+            logger.info(
+                f"[Rerank] DeepInfra rerank: {len(documents)} docs "
+                f"in {elapsed * 1000:.0f}ms"
+            )
 
             return standardized_results
 
