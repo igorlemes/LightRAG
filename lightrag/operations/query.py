@@ -832,9 +832,14 @@ async def _merge_all_chunks(
     chunks_vdb: BaseVectorStorage = None,
     chunk_tracking: dict = None,
     query_embedding: list[float] = None,
+    max_total_chunks: int = 100,
 ) -> list[dict]:
     """
     Merge chunks from different sources: vector_chunks + entity_chunks + relation_chunks.
+
+    Args:
+        max_total_chunks: Maximum total chunks to return (default: 100).
+            Limits candidates before reranking to prevent excessive API call times.
     """
     if chunk_tracking is None:
         chunk_tracking = {}
@@ -874,8 +879,12 @@ async def _merge_all_chunks(
     origin_len = len(vector_chunks) + len(entity_chunks) + len(relation_chunks)
 
     for i in range(max_len):
+        # Early-stop if we've reached the limit
+        if len(merged_chunks) >= max_total_chunks:
+            break
+
         # Add from vector chunks first (Naive mode)
-        if i < len(vector_chunks):
+        if i < len(vector_chunks) and len(merged_chunks) < max_total_chunks:
             chunk = vector_chunks[i]
             chunk_id = chunk.get("chunk_id") or chunk.get("id")
             if chunk_id and chunk_id not in seen_chunk_ids:
@@ -891,7 +900,7 @@ async def _merge_all_chunks(
                 )
 
         # Add from entity chunks (Local mode)
-        if i < len(entity_chunks):
+        if i < len(entity_chunks) and len(merged_chunks) < max_total_chunks:
             chunk = entity_chunks[i]
             chunk_id = chunk.get("chunk_id") or chunk.get("id")
             if chunk_id and chunk_id not in seen_chunk_ids:
@@ -907,7 +916,7 @@ async def _merge_all_chunks(
                 )
 
         # Add from relation chunks (Global mode)
-        if i < len(relation_chunks):
+        if i < len(relation_chunks) and len(merged_chunks) < max_total_chunks:
             chunk = relation_chunks[i]
             chunk_id = chunk.get("chunk_id") or chunk.get("id")
             if chunk_id and chunk_id not in seen_chunk_ids:
@@ -922,9 +931,15 @@ async def _merge_all_chunks(
                     }
                 )
 
-    logger.info(
-        f"Round-robin merged chunks: {origin_len} -> {len(merged_chunks)} (deduplicated {origin_len - len(merged_chunks)})"
-    )
+    if len(merged_chunks) >= max_total_chunks:
+        logger.info(
+            f"Round-robin merged chunks: {origin_len} -> {len(merged_chunks)} "
+            f"(capped at {max_total_chunks}, deduplicated {origin_len - len(merged_chunks) - (origin_len - len(seen_chunk_ids))})"
+        )
+    else:
+        logger.info(
+            f"Round-robin merged chunks: {origin_len} -> {len(merged_chunks)} (deduplicated {origin_len - len(merged_chunks)})"
+        )
 
     return merged_chunks
 
@@ -1162,6 +1177,10 @@ async def _build_query_context(
     )
 
     # Stage 3: Merge chunks using filtered entities/relations
+    # Get max_total_chunks from addon_params (defaults to 100 if not set)
+    max_total_chunks = text_chunks_db.global_config.get("addon_params", {}).get(
+        "rerank_max_candidates", 100
+    )
     merged_chunks = await _merge_all_chunks(
         filtered_entities=truncation_result["filtered_entities"],
         filtered_relations=truncation_result["filtered_relations"],
@@ -1173,6 +1192,7 @@ async def _build_query_context(
         chunks_vdb=chunks_vdb,
         chunk_tracking=search_result["chunk_tracking"],
         query_embedding=search_result["query_embedding"],
+        max_total_chunks=max_total_chunks,
     )
 
     if (

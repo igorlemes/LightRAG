@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -697,6 +698,118 @@ async def deepinfra_rerank(
             )
 
             return standardized_results
+
+
+async def parallel_deepinfra_rerank(
+    query: str,
+    documents: List[str],
+    batch_size: int = 50,
+    top_n: Optional[int] = None,
+    max_concurrent: int = 5,
+    api_key: Optional[str] = None,
+    model: str = "Qwen/Qwen3-Reranker-0.6B",
+    enable_chunking: bool = False,
+    max_tokens_per_doc: int = 8192,
+) -> List[Dict[str, Any]]:
+    """
+    Parallel batch reranking using DeepInfra API.
+
+    Splits documents into batches and executes rerank calls concurrently
+    for significant speedup on large document sets.
+
+    Args:
+        query: The search query
+        documents: List of document strings to rerank
+        batch_size: Number of documents per batch (default: 50)
+        top_n: Number of top results to return (applied after merging)
+        max_concurrent: Maximum concurrent API calls (default: 5)
+        api_key: DeepInfra API key
+        model: Rerank model name
+        enable_chunking: Whether to chunk long documents
+        max_tokens_per_doc: Max tokens per document for chunking
+
+    Returns:
+        List of {index, relevance_score} sorted by score descending
+    """
+    if not documents:
+        return []
+
+    start_time = time.time()
+    num_docs = len(documents)
+
+    # For small document sets, use regular rerank
+    if num_docs <= batch_size:
+        return await deepinfra_rerank(
+            query=query,
+            documents=documents,
+            top_n=top_n,
+            api_key=api_key,
+            model=model,
+            enable_chunking=enable_chunking,
+            max_tokens_per_doc=max_tokens_per_doc,
+        )
+
+    # Split into batches
+    batches = [
+        documents[i : i + batch_size] for i in range(0, num_docs, batch_size)
+    ]
+    num_batches = len(batches)
+
+    logger.debug(
+        f"[Rerank] Parallel: splitting {num_docs} docs into {num_batches} batches of ~{batch_size}"
+    )
+
+    # Create semaphore to limit concurrent calls
+    semaphore = asyncio.Semaphore(max_concurrent)
+
+    async def rerank_batch(batch_idx: int, batch_docs: List[str]):
+        """Rerank a single batch with semaphore control."""
+        async with semaphore:
+            try:
+                results = await deepinfra_rerank(
+                    query=query,
+                    documents=batch_docs,
+                    top_n=None,  # Get all results, apply top_n after merge
+                    api_key=api_key,
+                    model=model,
+                    enable_chunking=enable_chunking,
+                    max_tokens_per_doc=max_tokens_per_doc,
+                )
+                return batch_idx, results
+            except Exception as e:
+                logger.warning(f"[Rerank] Batch {batch_idx} failed: {e}")
+                return batch_idx, []
+
+    # Execute all batches concurrently
+    tasks = [rerank_batch(i, batch) for i, batch in enumerate(batches)]
+    batch_results = await asyncio.gather(*tasks)
+
+    # Merge results, adjusting indices to global document positions
+    all_results = []
+    for batch_idx, results in batch_results:
+        batch_offset = batch_idx * batch_size
+        for result in results:
+            all_results.append(
+                {
+                    "index": result["index"] + batch_offset,
+                    "relevance_score": result["relevance_score"],
+                }
+            )
+
+    # Sort by relevance score descending
+    all_results.sort(key=lambda x: x["relevance_score"], reverse=True)
+
+    # Apply top_n limit
+    if top_n is not None and len(all_results) > top_n:
+        all_results = all_results[:top_n]
+
+    elapsed = time.time() - start_time
+    logger.info(
+        f"[Rerank] Parallel batch: {num_batches} batches of {batch_size} docs "
+        f"({num_docs} total) in {elapsed * 1000:.0f}ms"
+    )
+
+    return all_results
 
 
 """Please run this test as a module:
