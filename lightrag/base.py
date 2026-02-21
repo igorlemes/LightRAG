@@ -21,6 +21,7 @@ from dotenv import load_dotenv
 from .constants import (
     DEFAULT_CHUNK_TOP_K,
     DEFAULT_HISTORY_TURNS,
+    DEFAULT_MAX_CHUNKS_PER_DOC,
     DEFAULT_MAX_ENTITY_TOKENS,
     DEFAULT_MAX_RELATION_TOKENS,
     DEFAULT_MAX_TOTAL_TOKENS,
@@ -116,6 +117,11 @@ class QueryParam:
     """Number of text chunks to retrieve initially from vector search and keep after reranking.
     If None, defaults to top_k value.
     """
+
+    max_chunks_per_doc: int = int(
+        os.getenv("MAX_CHUNKS_PER_DOC", str(DEFAULT_MAX_CHUNKS_PER_DOC))
+    )
+    """Maximum number of chunks to return per document. Ensures document diversity in results."""
 
     max_entity_tokens: int = int(
         os.getenv("MAX_ENTITY_TOKENS", str(DEFAULT_MAX_ENTITY_TOKENS))

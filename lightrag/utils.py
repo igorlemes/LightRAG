@@ -2905,6 +2905,33 @@ async def apply_rerank_with_document_aggregation(
     return aggregated
 
 
+def limit_chunks_per_document(chunks: list[dict], max_per_doc: int) -> list[dict]:
+    """Limit the number of chunks per document, keeping highest-scoring ones.
+
+    Args:
+        chunks: List of chunks sorted by relevance (highest first)
+        max_per_doc: Maximum chunks to keep per document
+
+    Returns:
+        List of chunks with at most max_per_doc chunks per document
+    """
+    if max_per_doc <= 0:
+        return chunks
+
+    doc_counts: dict[str, int] = {}
+    limited_chunks = []
+
+    for chunk in chunks:
+        doc_id = (
+            chunk.get("file_path") or chunk.get("full_doc_id") or chunk.get("id", "")
+        )
+        if doc_counts.get(doc_id, 0) < max_per_doc:
+            limited_chunks.append(chunk)
+            doc_counts[doc_id] = doc_counts.get(doc_id, 0) + 1
+
+    return limited_chunks
+
+
 async def process_chunks_unified(
     query: str,
     unique_chunks: list[dict],
@@ -2967,6 +2994,17 @@ async def process_chunks_unified(
                 )
             if not unique_chunks:
                 return []
+
+    # 2.5. Apply document-level chunk limiting for diversity
+    max_chunks_per_doc = getattr(query_param, "max_chunks_per_doc", 0)
+    if max_chunks_per_doc > 0:
+        original_count = len(unique_chunks)
+        unique_chunks = limit_chunks_per_document(unique_chunks, max_chunks_per_doc)
+        if len(unique_chunks) < original_count:
+            logger.info(
+                f"Document diversity: {len(unique_chunks)} chunks from {original_count} "
+                f"(max {max_chunks_per_doc} per doc)"
+            )
 
     # 3. Apply chunk_top_k limiting if specified
     if query_param.chunk_top_k is not None and query_param.chunk_top_k > 0:
