@@ -1,0 +1,106 @@
+"""Tests for the KG integrity repair command construction."""
+
+import pytest
+
+pytestmark = pytest.mark.offline
+
+
+@pytest.mark.parametrize(
+    ("embedding_dim", "expected_embedding_dim"), [("", 1024), ("1536", 1536)]
+)
+async def test_cli_embedding_dim(monkeypatch, embedding_dim, expected_embedding_dim):
+    import lightrag
+    from lightrag.tools import kg_integrity_repair
+
+    opened: dict[str, object] = {}
+
+    class _FakeRAG:
+        def __init__(self, **kwargs):
+            opened.update(kwargs)
+
+        async def initialize_storages(self):
+            return None
+
+        async def finalize_storages(self):
+            return None
+
+    async def _audit(_rag, *, apply):
+        return object()
+
+    monkeypatch.setenv("EMBEDDING_DIM", embedding_dim)
+    monkeypatch.setattr(lightrag, "LightRAG", _FakeRAG)
+    monkeypatch.setattr(kg_integrity_repair, "audit_kg_integrity", _audit)
+    monkeypatch.setattr(kg_integrity_repair, "_print_report", lambda *_args: None)
+
+    assert await kg_integrity_repair._async_main(apply=False, verbose=False) is True
+    assert opened["embedding_func"].embedding_dim == expected_embedding_dim
+
+
+class _FakeGraph:
+    def __init__(self, nodes, edges):
+        self._nodes = nodes
+        self._edges = edges
+
+    async def get_all_nodes(self):
+        return self._nodes
+
+    async def get_all_edges(self):
+        return self._edges
+
+
+class _FakeKV:
+    def __init__(self, rows):
+        self._rows = rows
+
+    async def get_by_id(self, key):
+        return self._rows.get(key)
+
+    async def get_by_ids(self, keys):
+        return [self._rows.get(k) for k in keys]
+
+
+class _FakeDocStatus:
+    def __init__(self, rows):
+        self._rows = rows
+
+    async def get_docs_by_statuses(self, _statuses, strict=True):
+        return self._rows
+
+
+class _FakeRAG:
+    def __init__(self, nodes, edges, chunks, doc_ids):
+        self.chunk_entity_relation_graph = _FakeGraph(nodes, edges)
+        self.text_chunks = _FakeKV(chunks)
+        self.full_entities = _FakeKV({})
+        self.full_relations = _FakeKV({})
+        self.doc_status = _FakeDocStatus({d: {} for d in doc_ids})
+        self.entity_chunks = None
+        self.relation_chunks = None
+
+
+async def test_audit_merges_source_ids_across_duplicate_edges_and_nodes():
+    from lightrag.tools.kg_integrity_repair import audit_kg_integrity
+
+    rag = _FakeRAG(
+        nodes=[
+            {"entity_id": "A", "source_id": "chunk-1"},
+            {"entity_id": "A", "source_id": "chunk-2"},
+            {"entity_id": "B", "source_id": "chunk-1"},
+        ],
+        edges=[
+            {"source": "A", "target": "B", "source_id": "orphan-chunk"},
+            {"source": "B", "target": "A", "source_id": "chunk-2"},
+        ],
+        chunks={
+            "chunk-1": {"full_doc_id": "doc-1"},
+            "chunk-2": {"full_doc_id": "doc-2"},
+        },
+        doc_ids=["doc-1", "doc-2"],
+    )
+
+    report = await audit_kg_integrity(rag, apply=False)
+
+    assert report["orphan_relations"] == []
+    assert report["anchorless_docs"] == []
+    assert report["missing_entity_anchors"] == {"doc-1": ["A", "B"], "doc-2": ["A"]}
+    assert report["missing_relation_anchors"] == {"doc-2": [["A", "B"]]}

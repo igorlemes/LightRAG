@@ -1,11 +1,13 @@
-import { useEffect, useState } from 'react'
+import { useMemo } from 'react'
 import { useGraphStore, RawNodeType, RawEdgeType } from '@/stores/graph'
+import { useBackendState } from '@/stores/state'
 import Text from '@/components/ui/Text'
 import Button from '@/components/ui/Button'
 import useLightragGraph from '@/hooks/useLightragGraph'
 import { useTranslation } from 'react-i18next'
-import { GitBranchPlus, Scissors } from 'lucide-react'
+import { GitBranchPlus, Scissors, Lock } from 'lucide-react'
 import EditablePropertyRow from './EditablePropertyRow'
+import { getPropertyNameTranslation } from './propertyNames'
 
 /**
  * Component that view properties of elements in graph.
@@ -17,12 +19,9 @@ const PropertiesView = () => {
   const selectedEdge = useGraphStore.use.selectedEdge()
   const focusedEdge = useGraphStore.use.focusedEdge()
   const graphDataVersion = useGraphStore.use.graphDataVersion()
+  const pipelineBusy = useBackendState.use.pipelineBusy()
 
-  const [currentElement, setCurrentElement] = useState<NodeType | EdgeType | null>(null)
-  const [currentType, setCurrentType] = useState<'node' | 'edge' | null>(null)
-
-  // This effect will run when selection changes or when graph data is updated
-  useEffect(() => {
+  const { currentElement, currentType } = useMemo(() => {
     let type: 'node' | 'edge' | null = null
     let element: RawNodeType | RawEdgeType | null = null
     if (focusedNode) {
@@ -40,27 +39,16 @@ const PropertiesView = () => {
     }
 
     if (element) {
-      if (type == 'node') {
-        setCurrentElement(refineNodeProperties(element as any))
-      } else {
-        setCurrentElement(refineEdgeProperties(element as any))
+      return {
+        currentElement: type === 'node'
+          ? refineNodeProperties(element as any)
+          : refineEdgeProperties(element as any),
+        currentType: type
       }
-      setCurrentType(type)
-    } else {
-      setCurrentElement(null)
-      setCurrentType(null)
     }
-  }, [
-    focusedNode,
-    selectedNode,
-    focusedEdge,
-    selectedEdge,
-    graphDataVersion, // Add dependency on graphDataVersion to refresh when data changes
-    setCurrentElement,
-    setCurrentType,
-    getNode,
-    getEdge
-  ])
+    return { currentElement: null, currentType: null }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusedNode, selectedNode, focusedEdge, selectedEdge, graphDataVersion, getNode, getEdge])
 
   if (!currentElement) {
     return <></>
@@ -68,9 +56,9 @@ const PropertiesView = () => {
   return (
     <div className="bg-background/80 max-w-xs rounded-lg border-2 p-2 text-xs backdrop-blur-lg">
       {currentType == 'node' ? (
-        <NodePropertiesView node={currentElement as any} />
+        <NodePropertiesView node={currentElement as any} pipelineBusy={pipelineBusy} />
       ) : (
-        <EdgePropertiesView edge={currentElement as any} />
+        <EdgePropertiesView edge={currentElement as any} pipelineBusy={pipelineBusy} />
       )}
     </div>
   )
@@ -184,7 +172,8 @@ const PropertyRow = ({
   sourceId,
   targetId,
   isEditable = false,
-  truncate
+  truncate,
+  pipelineBusy = false
 }: {
   name: string
   value: any
@@ -199,14 +188,9 @@ const PropertyRow = ({
   targetId?: string
   isEditable?: boolean
   truncate?: string
+  pipelineBusy?: boolean
 }) => {
   const { t } = useTranslation()
-
-  const getPropertyNameTranslation = (name: string) => {
-    const translationKey = `graphPanel.propertiesView.node.propertyNames.${name}`
-    const translation = t(translationKey)
-    return translation === translationKey ? name : translation
-  }
 
   // Utility function to convert <SEP> to newlines
   const formatValueWithSeparators = (value: any): string => {
@@ -240,6 +224,7 @@ const PropertyRow = ({
         sourceId={sourceId}
         targetId={targetId}
         isEditable={true}
+        pipelineBusy={pipelineBusy}
         tooltip={tooltip || (typeof value === 'string' ? value : JSON.stringify(value, null, 2))}
       />
     )
@@ -249,12 +234,12 @@ const PropertyRow = ({
   return (
     <div className="flex items-center gap-2">
       <span className="text-primary/60 tracking-wide whitespace-nowrap">
-        {getPropertyNameTranslation(name)}
+        {getPropertyNameTranslation(t, name)}
         {name === 'source_id' && truncate && <sup className="text-red-500">†</sup>}
       </span>:
       <Text
         className="hover:bg-primary/20 rounded p-1 overflow-hidden text-ellipsis"
-        tooltipClassName="max-w-96 -translate-x-13"
+        tooltipClassName="max-w-[min(24rem,calc(100vw-2rem))] -translate-x-13"
         text={formattedValue}
         tooltip={formattedTooltip}
         side="left"
@@ -264,7 +249,7 @@ const PropertyRow = ({
   )
 }
 
-const NodePropertiesView = ({ node }: { node: NodeType }) => {
+const NodePropertiesView = ({ node, pipelineBusy }: { node: NodeType; pipelineBusy: boolean }) => {
   const { t } = useTranslation()
 
   const handleExpandNode = () => {
@@ -280,6 +265,20 @@ const NodePropertiesView = ({ node }: { node: NodeType }) => {
       <div className="flex justify-between items-center">
         <h3 className="text-md pl-1 font-bold tracking-wide text-blue-700">{t('graphPanel.propertiesView.node.title')}</h3>
         <div className="flex gap-3">
+          {pipelineBusy && (
+            <Button
+              type="button"
+              size="icon"
+              variant="ghost"
+              aria-label={t('graphPanel.propertiesView.editLockedByPipeline')}
+              aria-disabled="true"
+              className="h-7 w-7 border border-amber-400 hover:bg-amber-50 dark:border-amber-600 dark:hover:bg-amber-900/40 !cursor-default"
+              tooltip={t('graphPanel.propertiesView.editLockedByPipeline')}
+              onClick={(e) => e.preventDefault()}
+            >
+              <Lock className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+            </Button>
+          )}
           <Button
             size="icon"
             variant="ghost"
@@ -327,6 +326,7 @@ const NodePropertiesView = ({ node }: { node: NodeType }) => {
                 entityType="node"
                 isEditable={name === 'description' || name === 'entity_id' || name === 'entity_type'}
                 truncate={node.properties['truncate']}
+                pipelineBusy={pipelineBusy}
               />
             )
           })}
@@ -356,11 +356,27 @@ const NodePropertiesView = ({ node }: { node: NodeType }) => {
   )
 }
 
-const EdgePropertiesView = ({ edge }: { edge: EdgeType }) => {
+const EdgePropertiesView = ({ edge, pipelineBusy }: { edge: EdgeType; pipelineBusy: boolean }) => {
   const { t } = useTranslation()
   return (
     <div className="flex flex-col gap-2">
-      <h3 className="text-md pl-1 font-bold tracking-wide text-violet-700">{t('graphPanel.propertiesView.edge.title')}</h3>
+      <div className="flex justify-between items-center">
+        <h3 className="text-md pl-1 font-bold tracking-wide text-violet-700">{t('graphPanel.propertiesView.edge.title')}</h3>
+        {pipelineBusy && (
+          <Button
+            type="button"
+            size="icon"
+            variant="ghost"
+            aria-label={t('graphPanel.propertiesView.editLockedByPipeline')}
+            aria-disabled="true"
+            className="h-7 w-7 border border-amber-400 hover:bg-amber-50 dark:border-amber-600 dark:hover:bg-amber-900/40 !cursor-default"
+            tooltip={t('graphPanel.propertiesView.editLockedByPipeline')}
+            onClick={(e) => e.preventDefault()}
+          >
+            <Lock className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+          </Button>
+        )}
+      </div>
       <div className="bg-primary/5 max-h-96 overflow-auto rounded p-1">
         <PropertyRow name={t('graphPanel.propertiesView.edge.id')} value={edge.id} />
         {edge.type && <PropertyRow name={t('graphPanel.propertiesView.edge.type')} value={edge.type} />}
@@ -397,6 +413,7 @@ const EdgePropertiesView = ({ edge }: { edge: EdgeType }) => {
                 targetId={edge.targetNode?.properties['entity_id'] || edge.target}
                 isEditable={name === 'description' || name === 'keywords'}
                 truncate={edge.properties['truncate']}
+                pipelineBusy={pipelineBusy}
               />
             )
           })}

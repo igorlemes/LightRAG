@@ -9,10 +9,53 @@ from argparse import ArgumentParser, Namespace
 import argparse
 import json
 from dataclasses import asdict, dataclass, field
-from typing import Any, ClassVar, List, get_args, get_origin
+from typing import Any, ClassVar, List, Literal, Union, get_args, get_origin
 
-from lightrag.utils import get_env_value
+from lightrag.utils import (
+    ENV_BOOL_FALSE_WORDS,
+    ENV_BOOL_TRUE_WORDS,
+    get_env_value,
+    logger,
+)
 from lightrag.constants import DEFAULT_TEMPERATURE
+
+# Spellings accepted for boolean-valued options, shared with get_env_value so
+# the env, CLI and bool-or-literal parsers cannot drift apart.
+_BOOL_TRUE_WORDS = ENV_BOOL_TRUE_WORDS
+_BOOL_FALSE_WORDS = ENV_BOOL_FALSE_WORDS
+
+
+class _Unset:
+    """Marks "the env value was unusable" for paths that must leave a field unset.
+
+    Passed to ``get_env_value`` as the default, so its repr is what the
+    operator reads in the "using default ..." warning.
+    """
+
+    def __repr__(self) -> str:
+        return "<not set: base option or provider default>"
+
+
+_UNSET = _Unset()
+
+
+def _parse_role_json(env_name: str, raw: str, field_type: Any) -> Any:
+    """Parse a JSON role override, or warn and return ``_UNSET``."""
+    expected = dict if field_type is dict else list
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        parsed = _UNSET
+    if isinstance(parsed, expected):
+        return parsed
+    logger.warning(
+        "Environment variable %s=%r is not a valid JSON %s, using default %r",
+        env_name,
+        raw,
+        "object" if expected is dict else "array",
+        _UNSET,
+    )
+    return _UNSET
 
 
 def _resolve_optional_type(field_type: Any) -> Any:
@@ -27,6 +70,60 @@ def _resolve_optional_type(field_type: Any) -> Any:
         if len(non_none_args) == 1:
             return non_none_args[0]
     return field_type
+
+
+def _bool_or_literal_choices(field_type: Any) -> tuple[str, ...] | None:
+    """Named string values of a ``Union[bool, Literal["a", "b"]]`` annotation.
+
+    Some provider options are a boolean that additionally accepts a few named
+    levels -- Ollama's ``think`` is on/off *or* ``low``/``medium``/``high``.
+    Returns the literal spellings for such an annotation and ``None`` for
+    everything else, so the parsers below stay generic instead of special-casing
+    one field. Written with ``typing.Union`` on purpose: ``bool | Literal[...]``
+    builds a ``types.UnionType`` whose ``get_origin`` is not ``Union``, and this
+    detection would silently miss it.
+    """
+    if get_origin(field_type) is not Union:
+        return None
+    args = get_args(field_type)
+    literals = [arg for arg in args if get_origin(arg) is Literal]
+    if len(args) != 2 or len(literals) != 1 or bool not in args:
+        return None
+    choices = get_args(literals[0])
+    if not all(isinstance(choice, str) for choice in choices):
+        return None
+    return choices
+
+
+def _make_bool_or_literal_parser(choices: tuple[str, ...], env_name: str):
+    """Build the value parser for a :func:`_bool_or_literal_choices` field.
+
+    Unrecognized input raises instead of falling back. A plain bool option can
+    afford "not true means false", but here a typo (``hgih`` for ``high``) would
+    otherwise be silently downgraded to *off* -- turning a feature the user
+    asked to dial up into one they turned off, with nothing in the logs. That
+    also deliberately differs from the list/dict branches of ``add_args``, which
+    treat unparseable env values as unset: raising surfaces the mistake while
+    the server is still starting.
+    """
+
+    def parse(value):
+        if isinstance(value, bool):
+            return value
+        text = str(value).strip().lower()
+        if text in _BOOL_TRUE_WORDS:
+            return True
+        if text in _BOOL_FALSE_WORDS:
+            return False
+        if text in choices:
+            return text
+        raise argparse.ArgumentTypeError(
+            f"{env_name}={value!r} is not valid: expected a boolean "
+            f"({'/'.join(_BOOL_TRUE_WORDS[:2])}/{'/'.join(_BOOL_FALSE_WORDS[:2])}) "
+            f"or one of {', '.join(choices)}"
+        )
+
+    return parse
 
 
 # =============================================================================
@@ -168,15 +265,44 @@ class BindingOptions:
                     default=env_value,
                     help=arg_item["help"],
                 )
+            # Handle booleans that also accept a few named levels (Ollama's
+            # think). Checked before the plain-bool branch: the annotation is a
+            # Union, so `is bool` would miss it and argparse would be handed the
+            # Union itself as a value converter.
+            elif bool_literal_choices := _bool_or_literal_choices(arg_item["type"]):
+                bool_or_literal_parser = _make_bool_or_literal_parser(
+                    bool_literal_choices, arg_item["env_name"]
+                )
+                # get_env_value with no value_type hands back the raw string;
+                # the parser owns every conversion, including the raise on
+                # garbage -- which propagates out of parse_args() by design.
+                env_value = get_env_value(f"{arg_item['env_name']}", argparse.SUPPRESS)
+                if env_value is not argparse.SUPPRESS:
+                    env_value = bool_or_literal_parser(env_value)
+
+                group.add_argument(
+                    f"--{arg_item['argname']}",
+                    type=bool_or_literal_parser,
+                    default=env_value,
+                    help=arg_item["help"],
+                )
             # Handle boolean types specially to avoid argparse bool() constructor issues
             elif arg_item["type"] is bool:
 
-                def bool_parser(value):
-                    """Custom boolean parser that handles string representations correctly"""
+                def bool_parser(value, _env_name=arg_item["env_name"]):
+                    """Parse a CLI boolean; an unrecognized spelling is an error."""
                     if isinstance(value, bool):
                         return value
                     if isinstance(value, str):
-                        return value.lower() in ("true", "1", "yes", "t", "on")
+                        text = value.strip().lower()
+                        if text in _BOOL_TRUE_WORDS:
+                            return True
+                        if text in _BOOL_FALSE_WORDS:
+                            return False
+                        raise argparse.ArgumentTypeError(
+                            f"{value!r} is not a valid boolean for "
+                            f"{_env_name}: expected true/false"
+                        )
                     return bool(value)
 
                 # Get environment variable with proper type conversion
@@ -342,6 +468,69 @@ class BindingOptions:
 
         return options
 
+    @classmethod
+    def options_dict_for_role(
+        cls, args: Namespace, role: str, is_cross_provider: bool = False
+    ) -> dict[str, Any]:
+        """
+        Extract role-specific provider options with proper inheritance.
+
+        Same provider:
+        - inherit the base binding options from parsed args
+        - overlay any role-specific environment variable overrides
+
+        Cross provider:
+        - start from empty provider options
+        - overlay any role-specific environment variable overrides
+
+        Role env vars follow the pattern:
+        `{ROLE}_{BINDING_PREFIX}_{FIELD}`
+        e.g. `EXTRACT_OPENAI_LLM_TEMPERATURE`
+        """
+        import os
+
+        if is_cross_provider:
+            base: dict[str, Any] = {}
+        else:
+            base = cls.options_dict(args)
+
+        role_upper = role.upper()
+        env_prefix = cls._binding_name.upper() + "_"
+
+        for arg_item in cls.args_env_name_type_value():
+            original_env = arg_item["env_name"]
+            role_env = f"{role_upper}_{original_env}"
+            field_name = original_env[len(env_prefix) :].lower()
+
+            env_raw = os.getenv(role_env)
+            if env_raw is None:
+                continue
+
+            field_type = _resolve_optional_type(arg_item["type"])
+
+            # A typed value that does not parse must never reach the provider
+            # payload as its raw string, where it would fail at request time
+            # far from the config. A bool-or-literal option raises (as its CLI
+            # flag does); every other typed option warns and stays unset, so
+            # the base option or the provider default applies.
+            literal_choices = _bool_or_literal_choices(field_type)
+            if literal_choices is not None:
+                base[field_name] = _make_bool_or_literal_parser(
+                    literal_choices, role_env
+                )(env_raw)
+                continue
+
+            if field_type in (bool, int, float):
+                parsed = get_env_value(role_env, _UNSET, field_type)
+            elif field_type in (list, List[str], dict):
+                parsed = _parse_role_json(role_env, env_raw, field_type)
+            else:
+                parsed = env_raw
+            if parsed is not _UNSET:
+                base[field_name] = parsed
+
+        return base
+
     def asdict(self) -> dict[str, Any]:
         """
         Convert an instance of binding options to a dictionary.
@@ -453,6 +642,13 @@ class _OllamaOptionsMixin:
         "embedding_only": "Only use for embeddings",
         "penalize_newline": "Penalize newline tokens",
         "stop": 'Stop sequences (JSON array of strings, e.g., \'["</s>", "\\n\\n"]\')',
+        "think": (
+            "Enable the model's extended-thinking/reasoning trace (LLM only, ignored "
+            "for embeddings). true/false or a reasoning level (low/medium/high, needs "
+            "an Ollama server that supports levels). Leave unset to follow the "
+            "model's own default -- setting true for a model without thinking support "
+            "makes Ollama reject the request"
+        ),
     }
 
 
@@ -467,6 +663,29 @@ class OllamaEmbeddingOptions(_OllamaOptionsMixin, BindingOptions):
 @dataclass
 class OllamaLLMOptions(_OllamaOptionsMixin, BindingOptions):
     """Options for Ollama LLM with specialized configuration for LLM tasks."""
+
+    # Whether the model may emit a hidden reasoning trace before its answer.
+    # Only meaningful for LLM calls, not embeddings, hence living here rather
+    # than on _OllamaOptionsMixin. Defaults to True (matching each model's
+    # own default) for every role, including extraction/keyword, and the
+    # framework never overrides that default itself. A thinking-capable
+    # model can exhaust its whole generation budget on hidden reasoning
+    # before extraction ever emits structured output, but
+    # disabling thinking isn't universally correct either -- it measurably
+    # hurts extraction quality on some smaller models. That's a judgment
+    # call about a specific model, which the person running it is better
+    # placed to make than this library: set EXTRACT_OLLAMA_LLM_THINK=false
+    # / KEYWORD_OLLAMA_LLM_THINK=false (or OLLAMA_LLM_THINK=false globally)
+    # if your model needs it.
+    #
+    # The True here is documentation, not a value that ships: every field is
+    # argparse.SUPPRESS-defaulted, so an unconfigured think stays absent from
+    # the options dict and out of the request body entirely, leaving Ollama to
+    # apply its own default (which, for a thinking-capable model, is exactly
+    # this True). Beyond on/off, Ollama accepts named reasoning levels, hence
+    # the Union -- spelled with typing.Union because `bool | Literal[...]` is a
+    # types.UnionType that _bool_or_literal_choices does not recognize.
+    think: Union[bool, Literal["low", "medium", "high"]] = True
 
     # mandatory name of binding
     _binding_name: ClassVar[str] = "ollama_llm"
@@ -504,7 +723,7 @@ class GeminiLLMOptions(BindingOptions):
         "stop_sequences": "Stop sequences (JSON array of strings, e.g., '[\"END\"]')",
         "seed": "Random seed for reproducible generation (leave empty for random)",
         "thinking_config": "Thinking configuration (JSON dict, e.g., '{\"thinking_budget\": 1024}' or '{\"include_thoughts\": true}')",
-        "safety_settings": "JSON object with Gemini safety settings overrides",
+        "safety_settings": 'Safety settings as a JSON object mapping category to threshold (e.g., \'{"HARM_CATEGORY_HARASSMENT": "BLOCK_NONE"}\')',
     }
 
 
@@ -514,10 +733,10 @@ class GeminiEmbeddingOptions(BindingOptions):
 
     _binding_name: ClassVar[str] = "gemini_embedding"
 
-    task_type: str = "RETRIEVAL_DOCUMENT"
+    task_type: str | None = None
 
     _help: ClassVar[dict[str, str]] = {
-        "task_type": "Task type for embedding optimization (RETRIEVAL_DOCUMENT, RETRIEVAL_QUERY, SEMANTIC_SIMILARITY, CLASSIFICATION, CLUSTERING, CODE_RETRIEVAL_QUERY, QUESTION_ANSWERING, FACT_VERIFICATION)",
+        "task_type": "Task type for embedding optimization. If not specified, automatically determined from context (RETRIEVAL_QUERY for queries, RETRIEVAL_DOCUMENT for documents). Supported types: RETRIEVAL_DOCUMENT, RETRIEVAL_QUERY, SEMANTIC_SIMILARITY, CLASSIFICATION, CLUSTERING, CODE_RETRIEVAL_QUERY, QUESTION_ANSWERING, FACT_VERIFICATION",
     }
 
 
@@ -542,7 +761,7 @@ class OpenAILLMOptions(BindingOptions):
     frequency_penalty: float = 0.0  # Penalty for token frequency (-2.0 to 2.0)
     max_completion_tokens: int = None  # Maximum number of tokens to generate
     presence_penalty: float = 0.0  # Penalty for token presence (-2.0 to 2.0)
-    reasoning_effort: str = "medium"  # Reasoning effort level (low, medium, high)
+    reasoning_effort: str = "medium"  # Accepted values depend on the model
     safety_identifier: str = ""  # Safety identifier for content filtering
     service_tier: str = ""  # Service tier for API usage
     stop: List[str] = field(default_factory=list)  # Stop sequences
@@ -556,7 +775,7 @@ class OpenAILLMOptions(BindingOptions):
         "frequency_penalty": "Penalty for token frequency (-2.0 to 2.0, positive values discourage repetition)",
         "max_completion_tokens": "Maximum number of tokens to generate (optional, leave empty for model default)",
         "presence_penalty": "Penalty for token presence (-2.0 to 2.0, positive values encourage new topics)",
-        "reasoning_effort": "Reasoning effort level for o1 models (low, medium, high)",
+        "reasoning_effort": "Reasoning effort for reasoning models (e.g. none, low, medium, high); accepted values depend on the model",
         "safety_identifier": "Safety identifier for content filtering (optional)",
         "service_tier": "Service tier for API usage (optional)",
         "stop": 'Stop sequences (JSON array of strings, e.g., \'["</s>", "\\n\\n"]\')',
@@ -564,6 +783,81 @@ class OpenAILLMOptions(BindingOptions):
         "top_p": "Nucleus sampling parameter (0.0-1.0, lower = more focused)",
         "max_tokens": "Maximum number of tokens to generate (deprecated, use max_completion_tokens instead)",
         "extra_body": 'Extra body parameters for OpenRouter of vLLM (JSON dict, e.g., \'"reasoning": {"reasoning": {"enabled": false}}\')',
+    }
+
+
+# =============================================================================
+# Binding Options for OpenAI Responses API
+# =============================================================================
+#
+# Deliberately a separate namespace from ``openai_llm``: the Responses API
+# spells several parameters differently (``max_output_tokens`` rather than
+# ``max_completion_tokens``, a nested ``reasoning`` object rather than a flat
+# ``reasoning_effort``) and does not accept others at all. Sharing the
+# ``OPENAI_LLM_*`` namespace would let Chat Completions settings leak into the
+# Responses driver, where they are either wrong or rejected.
+# =============================================================================
+@dataclass
+class OpenAIResponsesLLMOptions(BindingOptions):
+    """Options for the OpenAI Responses API (``/v1/responses``)."""
+
+    # mandatory name of binding
+    _binding_name: ClassVar[str] = "openai_responses_llm"
+
+    # Sampling and generation parameters
+    max_output_tokens: int = None  # Maximum number of output tokens to generate
+    reasoning_effort: str = ""  # Accepted values depend on the model
+    reasoning_summary: str = ""  # Reasoning summary detail (auto, concise, detailed)
+    service_tier: str = ""  # Service tier for API usage
+    store: bool = False  # Server-side retention; the driver sends false unless set
+    temperature: float = DEFAULT_TEMPERATURE  # Controls randomness (0.0 to 2.0)
+    top_p: float = 1.0  # Nucleus sampling parameter (0.0 to 1.0)
+    truncation: str = ""  # Context-overflow strategy (auto, disabled)
+    extra_body: dict = None  # Extra body parameters for compatible gateways
+
+    # Help descriptions
+    _help: ClassVar[dict[str, str]] = {
+        "max_output_tokens": "Maximum number of output tokens to generate (optional, leave empty for model default)",
+        "reasoning_effort": "Reasoning effort for reasoning models (e.g. none, low, medium, high; accepted values depend on the model); sent as reasoning.effort",
+        "reasoning_summary": "Request reasoning summaries (auto, concise, detailed) so enable_cot calls can emit <think> content; sent as reasoning.summary. Leave empty for models without reasoning",
+        "service_tier": "Service tier for API usage (optional)",
+        "store": "Whether OpenAI retains the response server-side for later retrieval (default false; the API's own default is true)",
+        "temperature": "Controls randomness (0.0-2.0, higher = more creative)",
+        "top_p": "Nucleus sampling parameter (0.0-1.0, lower = more focused)",
+        "truncation": "Context-overflow strategy (auto, disabled)",
+        "extra_body": 'Extra body parameters for OpenAI-compatible gateways (JSON dict, e.g., \'{"foo": "bar"}\')',
+    }
+
+
+# =============================================================================
+# Binding Options for AWS Bedrock
+# =============================================================================
+#
+# Bedrock binding options map to the subset of the Bedrock Converse API
+# inferenceConfig that LightRAG's bedrock driver actually forwards. See
+# ``lightrag/llm/bedrock.py`` for the whitelist — any field added here that is
+# not in that whitelist will be silently dropped by the driver.
+# =============================================================================
+@dataclass
+class BedrockLLMOptions(BindingOptions):
+    """Options for AWS Bedrock LLM (Converse API inferenceConfig)."""
+
+    _binding_name: ClassVar[str] = "bedrock_llm"
+
+    temperature: float = DEFAULT_TEMPERATURE
+    max_tokens: int | None = None
+    top_p: float = 1.0
+    stop_sequences: List[str] = field(default_factory=list)
+    extra_fields: dict = None  # Converse API additionalModelRequestFields
+    cache_system_prompt: bool = False
+
+    _help: ClassVar[dict[str, str]] = {
+        "temperature": "Controls randomness (0.0-1.0 for most Bedrock models)",
+        "max_tokens": "Maximum tokens generated in the response (leave empty for model default)",
+        "top_p": "Nucleus sampling parameter (0.0-1.0)",
+        "stop_sequences": "Stop sequences (JSON array of strings, e.g., '[\"</s>\"]')",
+        "extra_fields": 'Model-specific request fields forwarded as Converse API additionalModelRequestFields (JSON dict, e.g., \'{"reasoning_config": {"type": "enabled"}}\')',
+        "cache_system_prompt": "Put a Converse cachePoint after the system prompt (prompt caching). Set it for the extract role only (EXTRACT_BEDROCK_LLM_CACHE_SYSTEM_PROMPT) and only for a model that supports Bedrock prompt caching",
     }
 
 

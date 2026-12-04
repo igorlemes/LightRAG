@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { Check, ChevronsUpDown, Loader2 } from 'lucide-react'
 import { useDebounce } from '@/hooks/useDebounce'
 
@@ -41,8 +41,13 @@ export interface AsyncSelectProps<T> {
   loadingSkeleton?: React.ReactNode
   /** Currently selected value */
   value: string
-  /** Callback when selection changes */
-  onChange: (value: string) => void
+  /**
+   * Callback when selection changes. `viaKeyboard` is true when the option was
+   * chosen with the keyboard; a caller that remounts this component on change
+   * (a new `key`) must then move focus back to the new trigger itself, because
+   * the trigger Radix would return focus to is gone.
+   */
+  onChange: (value: string, meta: { viaKeyboard: boolean }) => void
   /** Callback before opening the dropdown (async supported) */
   onBeforeOpen?: () => void | Promise<void>
   /** Accessibility label for the select field */
@@ -95,114 +100,79 @@ export function AsyncSelect<T>({
   clearable = true,
   debounceTime = 150
 }: AsyncSelectProps<T>) {
-  const [mounted, setMounted] = useState(false)
   const [open, setOpen] = useState(false)
-  const [options, setOptions] = useState<T[]>([])
+  // Whether the last interaction inside the popover was a pointer press:
+  // focus returns to the trigger only after a keyboard close, because a
+  // focused trigger opens its tooltip and a mouse user would see it pop up.
+  const pointerInteractionRef = useRef(false)
+  const [originalOptions, setOriginalOptions] = useState<T[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [selectedValue, setSelectedValue] = useState(value)
-  const [selectedOption, setSelectedOption] = useState<T | null>(null)
   const [searchTerm, setSearchTerm] = useState('')
   const debouncedSearchTerm = useDebounce(searchTerm, preload ? 0 : debounceTime)
-  const [originalOptions, setOriginalOptions] = useState<T[]>([])
-  const [initialValueDisplay, setInitialValueDisplay] = useState<React.ReactNode | null>(null)
 
-  useEffect(() => {
-    setMounted(true)
-    setSelectedValue(value)
-  }, [value])
-
-  // Add an effect to handle initial value display
-  useEffect(() => {
-    if (value && (!options.length || !selectedOption)) {
-      // Create a temporary display until options are loaded
-      setInitialValueDisplay(<div>{value}</div>)
-    } else if (selectedOption) {
-      // Once we find the actual selectedOption, clear the temporary display
-      setInitialValueDisplay(null)
+  // Derive the displayed options from the fetched list and search term, instead
+  // of mirroring them via setState in an effect.
+  const options = useMemo(() => {
+    if (preload && debouncedSearchTerm) {
+      return originalOptions.filter((option) =>
+        filterFn ? filterFn(option, debouncedSearchTerm) : true
+      )
     }
-  }, [value, options.length, selectedOption])
+    return originalOptions
+  }, [preload, debouncedSearchTerm, filterFn, originalOptions])
 
-  // Initialize selectedOption when options are loaded and value exists
+  // Derive selected option from value + currently-loaded options.
+  const selectedOption = useMemo(
+    () => (value ? options.find((opt) => getOptionValue(opt) === value) ?? null : null),
+    [value, options, getOptionValue]
+  )
+
+  // Show the raw value as a placeholder until the matching option is loaded.
+  const initialValueDisplay = useMemo(
+    () => (value && !selectedOption ? <div>{value}</div> : null),
+    [value, selectedOption]
+  )
+
+  // Fetch options whenever search term changes (skip filtering-only re-runs in preload mode)
   useEffect(() => {
-    if (value && options.length > 0) {
-      const option = options.find((opt) => getOptionValue(opt) === value)
-      if (option) {
-        setSelectedOption(option)
-      }
-    }
-  }, [value, options, getOptionValue])
-
-  // Effect for initial fetch
-  useEffect(() => {
-    const initializeOptions = async () => {
-      try {
-        setLoading(true)
-        setError(null)
-        // Always use empty query for initial load to show search history
-        const data = await fetcher('')
-        setOriginalOptions(data)
-        setOptions(data)
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to fetch options')
-      } finally {
-        setLoading(false)
-      }
-    }
-
-    if (!mounted) {
-      initializeOptions()
-    }
-  }, [mounted, fetcher])
-
-  useEffect(() => {
+    let cancelled = false
     const fetchOptions = async () => {
       try {
         setLoading(true)
         setError(null)
         const data = await fetcher(debouncedSearchTerm)
-        setOriginalOptions(data)
-        setOptions(data)
+        if (!cancelled) setOriginalOptions(data)
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to fetch options')
+        if (!cancelled) setError(err instanceof Error ? err.message : 'Failed to fetch options')
       } finally {
-        setLoading(false)
+        if (!cancelled) setLoading(false)
       }
     }
 
-    if (!mounted) {
-      fetchOptions()
-    } else if (!preload) {
-      fetchOptions()
-    } else if (preload) {
-      if (debouncedSearchTerm) {
-        setOptions(
-          originalOptions.filter((option) =>
-            filterFn ? filterFn(option, debouncedSearchTerm) : true
-          )
-        )
-      } else {
-        setOptions(originalOptions)
-      }
+    if (preload && originalOptions.length > 0) {
+      // Already fetched; rely on the memoised filter above.
+      return
     }
+    fetchOptions()
+    return () => { cancelled = true }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [fetcher, debouncedSearchTerm, mounted, preload, filterFn])
+  }, [fetcher, debouncedSearchTerm, preload])
 
   const handleSelect = useCallback(
     (currentValue: string) => {
-      const newValue = clearable && currentValue === selectedValue ? '' : currentValue
-      setSelectedValue(newValue)
-      setSelectedOption(options.find((option) => getOptionValue(option) === newValue) || null)
-      onChange(newValue)
+      const newValue = clearable && currentValue === value ? '' : currentValue
+      onChange(newValue, { viaKeyboard: !pointerInteractionRef.current })
       setOpen(false)
     },
-    [selectedValue, onChange, clearable, options, getOptionValue]
+    [value, onChange, clearable]
   )
 
   const handleOpenChange = useCallback(
     async (newOpen: boolean) => {
-      if (newOpen && onBeforeOpen) {
-        await onBeforeOpen()
+      if (newOpen) {
+        pointerInteractionRef.current = false
+        if (onBeforeOpen) await onBeforeOpen()
       }
       setOpen(newOpen)
     },
@@ -232,7 +202,9 @@ export function AsyncSelect<T>({
       </PopoverTrigger>
       <PopoverContent
         className={cn('p-0', className)}
-        onCloseAutoFocus={(e) => e.preventDefault()}
+        onPointerDownCapture={() => { pointerInteractionRef.current = true }}
+        onKeyDownCapture={() => { pointerInteractionRef.current = false }}
+        onCloseAutoFocus={(e) => { if (pointerInteractionRef.current) e.preventDefault() }}
         align="start"
         sideOffset={8}
         collisionPadding={5}
@@ -265,11 +237,14 @@ export function AsyncSelect<T>({
                 </CommandEmpty>
               ))}
             <CommandGroup>
-              {options.map((option) => {
+              {options.map((option, index) => {
                 const optionValue = getOptionValue(option);
-                // Fix cmdk filtering issue: use empty string when search is empty
-                // This ensures all items are shown when searchTerm is empty
-                const itemValue = searchTerm.trim() === '' ? '' : optionValue;
+                // cmdk only tracks which item is highlighted by this value
+                // (shouldFilter is off, so it never hides an item). It must be
+                // non-empty, or cmdk never highlights the item and the keyboard
+                // cannot pick it, and unique: cmdk trims it, so labels that
+                // differ only in surrounding whitespace would collide.
+                const itemValue = `${index}-${optionValue}`;
 
                 return (
                   <CommandItem
@@ -284,7 +259,7 @@ export function AsyncSelect<T>({
                     <Check
                       className={cn(
                         'ml-auto h-3 w-3',
-                        selectedValue === optionValue ? 'opacity-100' : 'opacity-0'
+                        value === optionValue ? 'opacity-100' : 'opacity-0'
                       )}
                     />
                   </CommandItem>
